@@ -57,14 +57,21 @@ func appsRegistryDefs() []*resourceDef {
 		{
 			group: apiGroupApps, version: "v1", kind: "ReplicaSet", listKind: "ReplicaSetList",
 			plural: "replicasets", namespaced: true, hasStatus: true, hasScale: true, reconcile: reconcileReplicaSet,
+			categories: []string{categoryAll},
 		},
 		{
-			group: apiGroupApps, version: "v1", kind: "StatefulSet", listKind: "StatefulSetList",
+			group: apiGroupApps, version: "v1", kind: kindStatefulSet, listKind: "StatefulSetList",
 			plural: "statefulsets", namespaced: true, hasStatus: true, hasScale: true, reconcile: reconcileStatefulSet,
+			categories: []string{categoryAll},
 		},
 		{
-			group: apiGroupApps, version: "v1", kind: "DaemonSet", listKind: "DaemonSetList",
+			group: apiGroupApps, version: apiVersionV1, kind: kindControllerRevision, listKind: "ControllerRevisionList",
+			plural: controllerRevisions, namespaced: true,
+		},
+		{
+			group: apiGroupApps, version: "v1", kind: kindDaemonSet, listKind: "DaemonSetList",
 			plural: "daemonsets", namespaced: true, hasStatus: true, reconcile: reconcileDaemonSet,
+			categories: []string{categoryAll},
 		},
 	}
 }
@@ -75,10 +82,13 @@ func batchRegistryDefs() []*resourceDef {
 			group: apiGroupBatch, version: "v1", kind: "Job", listKind: "JobList",
 			plural: "jobs", namespaced: true, hasStatus: true, reconcile: reconcileJob,
 			prepareCreate: prepareJob, prepareUpdate: keepJobSelector,
+			categories: []string{categoryAll},
 		},
 		{
 			group: apiGroupBatch, version: "v1", kind: "CronJob", listKind: "CronJobList",
 			plural: "cronjobs", namespaced: true, hasStatus: true,
+			validateCreate: validateCronJob, validateUpdate: validateCronJob,
+			categories: []string{categoryAll},
 		},
 	}
 }
@@ -135,7 +145,8 @@ func autoscalingRegistryDefs() []*resourceDef {
 		{
 			group: apiGroupAutoscaling, version: "v2", kind: "HorizontalPodAutoscaler",
 			listKind: "HorizontalPodAutoscalerList", plural: "horizontalpodautoscalers", namespaced: true, hasStatus: true,
-			reconcile: reconcileHPA,
+			validateCreate: validateHPA, validateUpdate: validateHPA, reconcile: reconcileHPA,
+			categories: []string{categoryAll},
 		},
 	}
 }
@@ -171,10 +182,12 @@ func coreRegistryDefs() []*resourceDef {
 		{
 			group: "", version: "v1", kind: "ResourceQuota", listKind: "ResourceQuotaList",
 			plural: "resourcequotas", namespaced: true, hasStatus: true,
+			reconcile: reconcileResourceQuota,
 		},
 		{
 			group: "", version: "v1", kind: "LimitRange", listKind: "LimitRangeList",
 			plural: "limitranges", namespaced: true,
+			reconcile: reconcileLimitRange,
 		},
 	}
 }

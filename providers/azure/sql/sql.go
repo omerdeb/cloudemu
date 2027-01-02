@@ -24,6 +24,7 @@ package sql
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -34,6 +35,7 @@ import (
 	"github.com/stackshy/cloudemu/v2/internal/lifecycle"
 	"github.com/stackshy/cloudemu/v2/internal/memstore"
 	"github.com/stackshy/cloudemu/v2/internal/settle"
+	"github.com/stackshy/cloudemu/v2/services/azureidentity"
 	mondriver "github.com/stackshy/cloudemu/v2/services/monitoring/driver"
 	rdsdriver "github.com/stackshy/cloudemu/v2/services/relationaldb/driver"
 	"github.com/stackshy/cloudemu/v2/services/scope"
@@ -59,8 +61,9 @@ const (
 )
 
 var (
-	_ rdsdriver.RelationalDB    = (*Mock)(nil)
-	_ rdsdriver.DatabaseUpdater = (*Mock)(nil)
+	_ rdsdriver.RelationalDB         = (*Mock)(nil)
+	_ rdsdriver.DatabaseUpdater      = (*Mock)(nil)
+	_ rdsdriver.LocationCapabilities = (*Mock)(nil)
 )
 
 // Mock is the in-memory Azure SQL implementation.
@@ -225,8 +228,53 @@ func cloneCluster(c rdsdriver.Cluster) rdsdriver.Cluster {
 	c.Tags = copyTags(c.Tags)
 	c.VPCSecurityGroups = cloneStrings(c.VPCSecurityGroups)
 	c.Members = cloneStrings(c.Members)
+	c.Identity = c.Identity.Clone()
+	c.AzureADAdministrator = cloneAzureADAdministrator(c.AzureADAdministrator)
 
 	return c
+}
+
+func cloneAzureADAdministrator(admin *rdsdriver.AzureADAdministrator) *rdsdriver.AzureADAdministrator {
+	if admin == nil {
+		return nil
+	}
+
+	out := *admin
+
+	return &out
+}
+
+// setServerIdentity applies the managed identity of a request to cluster. A nil
+// identity and an empty primary keep the stored ones. A server without
+// user-assigned identities has no primary one; an explicit or stale primary
+// that is no longer attached is rejected.
+func setServerIdentity(cluster *rdsdriver.Cluster, identity *azureidentity.Identity, primary string) error {
+	if identity != nil {
+		cluster.Identity = azureidentity.Resolve(identity.Over(cluster.Identity),
+			idgen.AzureID(cluster.Scope.Subscription, cluster.Scope.ResourceGroup, armProvider, "servers", cluster.ID))
+	}
+
+	if primary != "" {
+		cluster.PrimaryUserAssignedIdentityID = primary
+	}
+
+	if cluster.PrimaryUserAssignedIdentityID == "" {
+		return nil
+	}
+
+	if !validPrimaryUserAssignedIdentity(cluster.Identity, cluster.PrimaryUserAssignedIdentityID) {
+		if primary != "" || (cluster.Identity != nil && len(cluster.Identity.UserAssigned) > 0) {
+			return cerrors.NewReason(
+				cerrors.InvalidArgument,
+				reasonInvalidPrimaryIdentity,
+				"primaryUserAssignedIdentityId is not attached to the server",
+			)
+		}
+
+		cluster.PrimaryUserAssignedIdentityID = ""
+	}
+
+	return nil
 }
 
 //nolint:gocritic // value copy is intentional: the result must not alias the store.
@@ -521,6 +569,57 @@ func (m *Mock) transitionInstance(ctx context.Context, id, from, to string, cpu,
 	return nil
 }
 
+// visible reports whether the subscription of the call sees a server or managed
+// instance recorded at at. One without a subscription is seen by every call.
+func visible(ctx context.Context, at scope.Scope) bool {
+	return at.Subscription == "" || scope.Lists(ctx, at.Subscription)
+}
+
+// server returns the logical server id in the subscription of the call. The
+// caller holds a lock.
+func (m *Mock) server(ctx context.Context, id string) (rdsdriver.Cluster, bool) {
+	c, ok := m.clusters.Get(id)
+	if !ok || !visible(ctx, c.Scope) {
+		return rdsdriver.Cluster{}, false
+	}
+
+	return c, true
+}
+
+// otherSubscription refuses a call on a child of a server that another
+// subscription holds. A missing server is answered by the operation itself.
+func (m *Mock) otherSubscription(ctx context.Context, server string) error {
+	c, ok := m.clusters.Get(server)
+	if ok && !visible(ctx, c.Scope) {
+		return cerrors.Newf(cerrors.NotFound, "Azure SQL server %q not found", server)
+	}
+
+	return nil
+}
+
+// otherSubscriptionInstance is otherSubscription for a managed instance.
+func (m *Mock) otherSubscriptionInstance(ctx context.Context, name string) error {
+	mi, ok := m.managedInstances.Get(name)
+	if ok && !visible(ctx, mi.Scope) {
+		return cerrors.Newf(cerrors.NotFound, "managed instance %q not found", name)
+	}
+
+	return nil
+}
+
+// nameTaken refuses a create of a name that another resource group or
+// subscription holds: it is a host name, so it is taken for everyone. One that
+// was made without a scope, or without a part of it, is free for the caller to
+// take over.
+func nameTaken(have, want scope.Scope, name string) error {
+	differ := func(a, b string) bool { return a != "" && b != "" && !strings.EqualFold(a, b) }
+	if !differ(have.Subscription, want.Subscription) && !differ(have.ResourceGroup, want.ResourceGroup) {
+		return nil
+	}
+
+	return cerrors.Newf(cerrors.FailedPrecondition, "The name '%s' already exists. Choose a different name.", name)
+}
+
 // CreateCluster creates an Azure SQL logical server.
 //
 //nolint:gocritic // cfg matches the driver interface signature.
@@ -532,8 +631,21 @@ func (m *Mock) CreateCluster(_ context.Context, cfg rdsdriver.ClusterConfig) (*r
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if _, ok := m.clusters.Get(cfg.ID); ok {
+	if existing, ok := m.clusters.Get(cfg.ID); ok {
+		if err := nameTaken(existing.Scope, cfg.Scope, cfg.ID); err != nil {
+			return nil, err
+		}
+
 		return nil, cerrors.Newf(cerrors.AlreadyExists, "Azure SQL server %q already exists", cfg.ID)
+	}
+
+	if err := validateServerCreate(&cfg); err != nil {
+		return nil, err
+	}
+
+	masterUsername := cfg.MasterUsername
+	if cfg.AzureADOnlyAuthentication && masterUsername == "" {
+		masterUsername = generatedAzureSQLLogin(cfg.Scope.Subscription, cfg.Scope.ResourceGroup, cfg.ID)
 	}
 
 	cluster := rdsdriver.Cluster{
@@ -541,7 +653,7 @@ func (m *Mock) CreateCluster(_ context.Context, cfg rdsdriver.ClusterConfig) (*r
 		ARN:                           idgen.AzureID(m.opts.Region, m.opts.Region, armProvider, "servers", cfg.ID),
 		Engine:                        "SQLServer",
 		EngineVersion:                 orDefault(cfg.EngineVersion, defaultServerVersion),
-		MasterUsername:                cfg.MasterUsername,
+		MasterUsername:                masterUsername,
 		Endpoint:                      cfg.ID + ".database.windows.net",
 		Port:                          defaultPort,
 		State:                         rdsdriver.StateAvailable,
@@ -552,9 +664,26 @@ func (m *Mock) CreateCluster(_ context.Context, cfg rdsdriver.ClusterConfig) (*r
 		MinimalTLSVersion:             orDefault(cfg.MinimalTLSVersion, defaultMinimalTLSVersion),
 		PublicNetworkAccess:           orDefault(cfg.PublicNetworkAccess, defaultPublicNetworkAccess),
 		RestrictOutboundNetworkAccess: orDefault(cfg.RestrictOutboundNetworkAccess, defaultRestrictOutboundNetwork),
+		AzureADOnlyAuthentication:     cfg.AzureADOnlyAuthentication,
+		AzureADAdministrator:          cloneAzureADAdministrator(cfg.AzureADAdministrator),
+	}
+
+	if err := setServerIdentity(&cluster, cfg.Identity, cfg.PrimaryUserAssignedIdentityID); err != nil {
+		return nil, err
 	}
 
 	m.clusters.Set(cfg.ID, cluster)
+
+	if cluster.AzureADAdministrator != nil {
+		m.aadAdmins.Set(cfg.ID, rdsdriver.AADAdmin{
+			Server:   cfg.ID,
+			Name:     aadAdminName,
+			Login:    cluster.AzureADAdministrator.Login,
+			SID:      cluster.AzureADAdministrator.SID,
+			TenantID: cluster.AzureADAdministrator.TenantID,
+			ARN:      m.childARN(cfg.ID, "administrators", aadAdminName),
+		})
+	}
 
 	out := cloneCluster(cluster)
 
@@ -562,7 +691,7 @@ func (m *Mock) CreateCluster(_ context.Context, cfg rdsdriver.ClusterConfig) (*r
 }
 
 // DescribeClusters returns servers (or all if ids empty).
-func (m *Mock) DescribeClusters(_ context.Context, ids []string) ([]rdsdriver.Cluster, error) {
+func (m *Mock) DescribeClusters(ctx context.Context, ids []string) ([]rdsdriver.Cluster, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
@@ -572,7 +701,9 @@ func (m *Mock) DescribeClusters(_ context.Context, ids []string) ([]rdsdriver.Cl
 
 		//nolint:gocritic // map values are large structs; copy is unavoidable when materializing the result slice.
 		for _, v := range all {
-			out = append(out, cloneCluster(v))
+			if visible(ctx, v.Scope) {
+				out = append(out, cloneCluster(v))
+			}
 		}
 
 		return out, nil
@@ -581,7 +712,7 @@ func (m *Mock) DescribeClusters(_ context.Context, ids []string) ([]rdsdriver.Cl
 	out := make([]rdsdriver.Cluster, 0, len(ids))
 
 	for _, id := range ids {
-		cluster, ok := m.clusters.Get(id)
+		cluster, ok := m.server(ctx, id)
 		if !ok {
 			return nil, cerrors.Newf(cerrors.NotFound, "Azure SQL server %q not found", id)
 		}
@@ -596,14 +727,22 @@ func (m *Mock) DescribeClusters(_ context.Context, ids []string) ([]rdsdriver.Cl
 //
 //nolint:gocritic // input matches the driver interface signature.
 func (m *Mock) ModifyCluster(
-	_ context.Context, id string, input rdsdriver.ModifyInstanceInput,
+	ctx context.Context, id string, input rdsdriver.ModifyInstanceInput,
 ) (*rdsdriver.Cluster, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	cluster, ok := m.clusters.Get(id)
+	cluster, ok := m.server(ctx, id)
 	if !ok {
 		return nil, cerrors.Newf(cerrors.NotFound, "Azure SQL server %q not found", id)
+	}
+
+	if err := validateServerEnums(
+		input.MinimalTLSVersion,
+		input.PublicNetworkAccess,
+		input.RestrictOutboundNetworkAccess,
+	); err != nil {
+		return nil, err
 	}
 
 	if input.EngineVersion != "" {
@@ -626,6 +765,10 @@ func (m *Mock) ModifyCluster(
 		cluster.Tags = copyTags(input.Tags)
 	}
 
+	if err := setServerIdentity(&cluster, input.Identity, input.PrimaryUserAssignedIdentityID); err != nil {
+		return nil, err
+	}
+
 	m.clusters.Set(id, cluster)
 
 	out := cloneCluster(cluster)
@@ -637,12 +780,16 @@ func (m *Mock) ModifyCluster(
 // the mock matches that behavior so tests don't have to manually clean up.
 func (m *Mock) DeleteCluster(ctx context.Context, id string) (err error) {
 	at := m.serverScope(id)
+	if !visible(ctx, at) {
+		return cerrors.Newf(cerrors.NotFound, "Azure SQL server %q not found", id)
+	}
+
 	defer m.Extensions().Deleted(ctx, &err, at.Subscription, at.ResourceGroup, "Microsoft.Sql/servers", id)
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	cluster, ok := m.clusters.Get(id)
+	cluster, ok := m.server(ctx, id)
 	if !ok {
 		return cerrors.Newf(cerrors.NotFound, "Azure SQL server %q not found", id)
 	}
@@ -912,6 +1059,440 @@ func (*Mock) RestoreClusterFromSnapshot(
 ) (*rdsdriver.Cluster, error) {
 	return nil, cerrors.New(cerrors.InvalidArgument,
 		"Azure SQL does not support server-level snapshot restore")
+}
+
+const (
+	reasonExternalAdministratorLoginSameAsSQLAdmin        = "ExternalAdministratorLoginSameAsSqlAdmin"
+	reasonExternalAdministratorPrincipalType              = "ExternalAdministratorPrincipalType"
+	reasonInvalidExternalAdministratorLogin               = "InvalidExternalAdministratorLogin"
+	reasonInvalidExternalAdministratorSid                 = "InvalidExternalAdministratorSid"
+	reasonInvalidParameterValue                           = "InvalidParameterValue"
+	reasonInvalidPrimaryIdentity                          = "InvalidPrimaryIdentityId"
+	reasonInvalidServerAzureADAdminDeleteOperation        = "InvalidServerAzureADAdminDeleteOperation"
+	reasonInvalidSKUName                                  = "InvalidSkuName"
+	reasonMissingExternalAdministratorWithAzureADOnlyAuth = "MissingExternalAdministratorWithAadOnlyAuth"
+
+	enumNone      = "None"
+	enumEnabled   = "Enabled"
+	enumDisabled  = "Disabled"
+	skuBasic      = "BASIC"
+	skuStandard   = "STANDARD"
+	skuPremium    = "PREMIUM"
+	skuElastic    = "ELASTICPOOL"
+	skuFree       = "FREE"
+	skuPrefixGP   = "GP"
+	skuPrefixBC   = "BC"
+	skuPrefixHS   = "HS"
+	skuPrefixDW   = "DW"
+	skuS0         = "S0"
+	skuS1         = "S1"
+	skuS2         = "S2"
+	skuS3         = "S3"
+	skuS4         = "S4"
+	skuS6         = "S6"
+	skuS7         = "S7"
+	skuS9         = "S9"
+	skuS12        = "S12"
+	skuP1         = "P1"
+	skuP2         = "P2"
+	skuP4         = "P4"
+	skuP6         = "P6"
+	skuP11        = "P11"
+	skuP15        = "P15"
+	serverlessTag = "S"
+
+	vCoreFamilyNameParts         = 2
+	vCoreEmbeddedParts           = 3
+	vCoreServerlessEmbeddedParts = 4
+	vCoreFamilyFsv2              = "Fsv2"
+	vCoreFamilyDC                = "DC"
+	vCoreFamilyGen4              = "Gen4"
+	vCoreFamilyM                 = "M"
+	vCoreFamily8IM               = "8IM"
+	vCoreFamilyPRMS              = "PRMS"
+	vCoreFamilyMOPRMS            = "MOPRMS"
+)
+
+// validateServerCreate enforces the fields Azure requires only for a fresh
+// logical-server create. Update requests may omit them.
+func validateServerCreate(cfg *rdsdriver.ClusterConfig) error {
+	if cfg.Location == "" {
+		return invalidSQLParameter("location is required")
+	}
+
+	if err := validateServerAdministrators(cfg); err != nil {
+		return err
+	}
+
+	return validateServerEnums(
+		cfg.MinimalTLSVersion,
+		cfg.PublicNetworkAccess,
+		cfg.RestrictOutboundNetworkAccess,
+	)
+}
+
+func validateServerAdministrators(cfg *rdsdriver.ClusterConfig) error {
+	if err := validateServerCredentials(cfg); err != nil {
+		return err
+	}
+
+	if err := validateAzureADAdministrator(cfg.AzureADAdministrator); err != nil {
+		return err
+	}
+
+	return validateExternalAdministratorLogin(cfg)
+}
+
+func validateServerCredentials(cfg *rdsdriver.ClusterConfig) error {
+	if cfg.AzureADOnlyAuthentication {
+		if cfg.AzureADAdministrator == nil {
+			return invalidSQLReason(
+				reasonMissingExternalAdministratorWithAzureADOnlyAuth,
+				"administrators is required when azureADOnlyAuthentication is true",
+			)
+		}
+
+		return nil
+	}
+
+	if cfg.MasterUsername == "" {
+		return invalidSQLParameter("administratorLogin is required")
+	}
+
+	if cfg.MasterUserPassword == "" {
+		return invalidSQLParameter("administratorLoginPassword is required")
+	}
+
+	return nil
+}
+
+func validateExternalAdministratorLogin(cfg *rdsdriver.ClusterConfig) error {
+	admin := cfg.AzureADAdministrator
+	if admin == nil {
+		return nil
+	}
+
+	sqlAdmin := cfg.MasterUsername
+	if sqlAdmin == "" {
+		sqlAdmin = generatedAzureSQLLogin(cfg.Scope.Subscription, cfg.Scope.ResourceGroup, cfg.ID)
+	}
+
+	if strings.EqualFold(admin.Login, sqlAdmin) {
+		return invalidSQLReason(
+			reasonExternalAdministratorLoginSameAsSQLAdmin,
+			"administrators.login must differ from administratorLogin",
+		)
+	}
+
+	return nil
+}
+
+func validateAzureADAdministrator(admin *rdsdriver.AzureADAdministrator) error {
+	if admin == nil {
+		return nil
+	}
+
+	switch {
+	case admin.Login == "":
+		return invalidSQLReason(reasonInvalidExternalAdministratorLogin, "administrators.login is required")
+	case admin.SID == "":
+		return invalidSQLReason(reasonInvalidExternalAdministratorSid, "administrators.sid is required")
+	}
+
+	switch admin.AdministratorType {
+	case "", "ActiveDirectory":
+	default:
+		return invalidSQLParameter("invalid administrators.administratorType: " + admin.AdministratorType)
+	}
+
+	switch admin.PrincipalType {
+	case "", "User", "Group", "Application":
+	default:
+		return invalidSQLReason(
+			reasonExternalAdministratorPrincipalType,
+			"administrators.principalType must be User, Group, or Application",
+		)
+	}
+
+	return nil
+}
+
+func generatedAzureSQLLogin(subscription, resourceGroup, server string) string {
+	seed := strings.Join([]string{subscription, resourceGroup, server}, "/")
+	suffix := strings.ReplaceAll(idgen.SyntheticGUID(seed), "-", "")
+
+	return "CloudSA" + suffix
+}
+
+// validateServerEnums accepts empty values (the request omitted the field) and
+// rejects any supplied value outside the Microsoft.Sql enums.
+func validateServerEnums(tls, publicNetworkAccess, restrictOutbound string) error {
+	switch {
+	case tls != "" && !validMinimalTLSVersion(tls):
+		return invalidSQLParameter("invalid minimalTlsVersion: " + tls)
+	case publicNetworkAccess != "" && !validPublicNetworkAccess(publicNetworkAccess):
+		return invalidSQLParameter("invalid publicNetworkAccess: " + publicNetworkAccess)
+	case restrictOutbound != "" && !validRestrictOutboundNetworkAccess(restrictOutbound):
+		return invalidSQLParameter("invalid restrictOutboundNetworkAccess: " + restrictOutbound)
+	default:
+		return nil
+	}
+}
+
+func validMinimalTLSVersion(value string) bool {
+	switch value {
+	case enumNone, "1.0", "1.1", "1.2", "1.3":
+		return true
+	default:
+		return false
+	}
+}
+
+func validPublicNetworkAccess(value string) bool {
+	switch value {
+	case enumEnabled, enumDisabled, "SecuredByPerimeter":
+		return true
+	default:
+		return false
+	}
+}
+
+func validRestrictOutboundNetworkAccess(value string) bool {
+	return value == enumEnabled || value == enumDisabled
+}
+
+// validateDatabaseConfig checks the Azure SQL database enums and service
+// objective on both create and update. Empty optional values are valid: create
+// fills defaults, while update preserves the stored value.
+func validateDatabaseConfig(cfg *rdsdriver.DatabaseConfig) error {
+	switch {
+	case !validDatabaseSKU(cfg.SKUName, cfg.SKUFamily, cfg.SKUCapacity):
+		return invalidSKUName(cfg.SKUName)
+	case !validCreateMode(cfg.CreateMode):
+		return invalidSQLParameter("invalid createMode: " + cfg.CreateMode)
+	case cfg.ReadScale != "" && cfg.ReadScale != enumEnabled && cfg.ReadScale != enumDisabled:
+		return invalidSQLParameter("invalid readScale: " + cfg.ReadScale)
+	default:
+		return validateDatabaseIdentity(cfg.Identity)
+	}
+}
+
+// validDatabaseSKU recognizes the Azure SQL database service objectives the
+// mock accepts: the DTU Basic/Standard/Premium series, the elastic-pool
+// objective, the free offer, vCore names carrying a positive capacity either
+// embedded or supplied separately (including tier-only GP/BC/HS with separate
+// family and capacity), and the DWU names. Matching is case-insensitive.
+func validDatabaseSKU(name, family string, capacity int) bool {
+	normalized := strings.ToUpper(name)
+
+	switch normalized {
+	case "", skuBasic, skuStandard, skuPremium, skuElastic, skuFree,
+		skuS0, skuS1, skuS2, skuS3, skuS4, skuS6, skuS7, skuS9, skuS12,
+		skuP1, skuP2, skuP4, skuP6, skuP11, skuP15:
+		return true
+	}
+
+	if strings.HasPrefix(normalized, skuPrefixDW) {
+		return validDataWarehouseSKU(normalized[len(skuPrefixDW):])
+	}
+
+	return validVCoreSKU(normalized, family, capacity)
+}
+
+// validDataWarehouseSKU accepts only the documented Gen2 DWU service
+// objectives. Azure rejects arbitrary capacities and names without the "c"
+// suffix such as DW100.
+func validDataWarehouseSKU(suffix string) bool {
+	switch suffix {
+	case "100C", "200C", "300C", "400C", "500C",
+		"1000C", "1500C", "2000C", "2500C", "3000C",
+		"5000C", "6000C", "7500C", "10000C", "15000C", "30000C":
+		return true
+	default:
+		return false
+	}
+}
+
+// validVCoreSKU accepts the exact split GP_Gen5 / GP_S_Gen5 forms, which carry
+// capacity in sku.capacity; the tier-only GP/BC/HS form with separate family
+// and capacity; and embedded GP_Gen5_2 / GP_S_Gen5_2 forms. The tier, optional
+// serverless marker, and hardware family must be a supported Azure SQL
+// combination. name is already uppercased by the caller.
+func validVCoreSKU(name, family string, capacity int) bool {
+	parts := strings.Split(name, "_")
+
+	switch len(parts) {
+	case 1:
+		return validVCoreForm(parts[0], family, "", capacity, false)
+	case vCoreFamilyNameParts:
+		return validVCoreForm(parts[0], parts[1], "", capacity, false)
+	case vCoreEmbeddedParts:
+		if parts[1] == serverlessTag {
+			return validVCoreForm(parts[0], parts[2], "", capacity, true)
+		}
+
+		return validVCoreForm(parts[0], parts[1], parts[2], 0, false)
+	case vCoreServerlessEmbeddedParts:
+		return parts[1] == serverlessTag && validVCoreForm(parts[0], parts[2], parts[3], 0, true)
+	default:
+		return false
+	}
+}
+
+func validVCoreForm(prefix, family, embedded string, capacity int, serverless bool) bool {
+	if embedded != "" {
+		return validEmbeddedCapacity(embedded) &&
+			validVCoreFamily(prefix, canonicalVCoreFamily(family), serverless)
+	}
+
+	return capacity > 0 && validVCoreFamily(prefix, canonicalVCoreFamily(family), serverless)
+}
+
+// canonicalVCoreFamily maps any casing of a hardware family segment to the
+// canonical spelling used by validVCoreFamily.
+func canonicalVCoreFamily(family string) string {
+	switch strings.ToUpper(family) {
+	case "GEN4":
+		return vCoreFamilyGen4
+	case "GEN5":
+		return capabilityFamilyGen5
+	case "FSV2":
+		return vCoreFamilyFsv2
+	case "DC":
+		return vCoreFamilyDC
+	case "M":
+		return vCoreFamilyM
+	case "8IM":
+		return vCoreFamily8IM
+	case "PRMS":
+		return vCoreFamilyPRMS
+	case "MOPRMS":
+		return vCoreFamilyMOPRMS
+	default:
+		return family
+	}
+}
+
+func validEmbeddedCapacity(digits string) bool {
+	capacity, ok := parseSKUCapacity(digits)
+
+	return ok && capacity > 0
+}
+
+func validVCoreFamily(prefix, family string, serverless bool) bool {
+	switch prefix {
+	case skuPrefixGP:
+		switch family {
+		case capabilityFamilyGen5, vCoreFamilyGen4:
+			return true
+		case vCoreFamilyFsv2:
+			return !serverless
+		case vCoreFamilyDC:
+			return !serverless
+		default:
+			return false
+		}
+	case skuPrefixBC:
+		switch family {
+		case capabilityFamilyGen5, vCoreFamilyGen4, vCoreFamilyFsv2, vCoreFamilyDC, vCoreFamilyM:
+			return !serverless
+		default:
+			return false
+		}
+	case skuPrefixHS:
+		switch family {
+		case capabilityFamilyGen5, vCoreFamilyGen4, vCoreFamily8IM:
+			return true
+		case vCoreFamilyDC, vCoreFamilyPRMS, vCoreFamilyMOPRMS:
+			return !serverless
+		default:
+			return false
+		}
+	default:
+		return false
+	}
+}
+
+func parseSKUCapacity(value string) (int, bool) {
+	if !isDigits(value) || (len(value) > 1 && value[0] == '0') {
+		return 0, false
+	}
+
+	capacity, err := strconv.Atoi(value)
+
+	return capacity, err == nil
+}
+
+func isDigits(value string) bool {
+	if value == "" {
+		return false
+	}
+
+	for i := range len(value) {
+		if value[i] < '0' || value[i] > '9' {
+			return false
+		}
+	}
+
+	return true
+}
+
+func validCreateMode(mode string) bool {
+	switch mode {
+	case "",
+		"Copy",
+		"Default",
+		"OnlineSecondary",
+		"PointInTimeRestore",
+		"Recovery",
+		"Restore",
+		"RestoreExternalBackup",
+		"RestoreExternalBackupSecondary",
+		"RestoreLongTermRetentionBackup",
+		"Secondary":
+		return true
+	default:
+		return false
+	}
+}
+
+func validateDatabaseIdentity(identity *azureidentity.Identity) error {
+	if identity == nil {
+		return nil
+	}
+
+	switch identity.Type {
+	case "", enumNone, "UserAssigned":
+		return nil
+	default:
+		return invalidSQLParameter("invalid database identity type: " + identity.Type)
+	}
+}
+
+func validPrimaryUserAssignedIdentity(identity *azureidentity.Identity, primary string) bool {
+	if identity == nil {
+		return false
+	}
+
+	for id, value := range identity.UserAssigned {
+		if value != nil && strings.EqualFold(id, primary) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func invalidSQLParameter(message string) error {
+	return invalidSQLReason(reasonInvalidParameterValue, message)
+}
+
+func invalidSQLReason(reason, message string) error {
+	return cerrors.NewReason(cerrors.InvalidArgument, reason, message)
+}
+
+func invalidSKUName(name string) error {
+	return cerrors.NewReason(cerrors.InvalidArgument, reasonInvalidSKUName, "invalid sku.name: "+name)
 }
 
 func splitInstanceKey(id string) (server, database string) {

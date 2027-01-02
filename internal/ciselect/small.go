@@ -17,12 +17,17 @@ const maxServices = 3
 // serve or write the generated pages, which the Checks job does too.
 func slowReaders() []string { return []string{serveDir, coverage, harness} }
 
+// guardLists are the lists of the guards, such as the golden file of the driver
+// interfaces, which most changes of a service extend. Only the guards and a test
+// of persist read them, and a small change runs both.
+const guardLists = guards + "/testdata"
+
 // narrow cuts the plan down to the services of a small change: every code file
 // belongs to the packages of at most maxServices services, and nothing else of
 // the repository is built on them but the provider, the server and the handlers
 // that name them. In doubt the plan stays as it is.
 func (p *plan) narrow(changes []change, graphs []*graph, s *services) {
-	if p.Why != "" || p.Text || !p.Code {
+	if p.Shared != "" || p.Text || !p.Code {
 		return
 	}
 
@@ -37,7 +42,6 @@ func (p *plan) narrow(changes []change, graphs []*graph, s *services) {
 
 	p.Small = of
 	p.Tests = s.testsOf(p.Tests, of, dirs, graphs)
-	p.Compile = p.Compile && slices.ContainsFunc(dirs, s.named)
 	p.Clouds = nil
 
 	for _, name := range of {
@@ -61,15 +65,11 @@ func (p *plan) narrow(changes []change, graphs []*graph, s *services) {
 	}
 }
 
-// named reports whether a contrib module can name a symbol of a package. Every
-// service is somewhere below what the modules import, so that alone says nothing.
-func (s *services) named(dir string) bool { return under(dir, "services") || s.contrib[dir] }
-
 // touched returns the services of a small change and the packages it changes,
 // or why it is shared.
 func (s *services) touched(changes []change, graphs []*graph) (of, dirs []string, why string) {
 	for _, c := range changes {
-		if c.reading() || c.alwaysChecked() {
+		if c.reading() || c.alwaysChecked() || under(c.file, guardLists) {
 			continue
 		}
 
@@ -245,7 +245,7 @@ func (p *plan) fixturesOnly(changes []change, s *services) {
 		dirs = append(dirs, dir)
 	}
 
-	if p.Why == "" && len(dirs) > 0 {
+	if len(dirs) > 0 {
 		p.Terraform, p.SkipFixtures = s.terraform(dirs)
 	}
 }

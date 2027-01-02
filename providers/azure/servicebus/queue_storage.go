@@ -1,8 +1,10 @@
 package servicebus
 
 import (
+	"cmp"
 	"context"
 	"maps"
+	"regexp"
 	"slices"
 	"time"
 
@@ -124,7 +126,7 @@ func (m *Mock) UpdateMessage(
 		return driver.AzureUpdateMessageResult{}, err
 	}
 
-	if err := checkStorageVisibility(visibilityTimeout); err != nil {
+	if err := checkStorageVisibility(visibilityTimeout, nil, time.Time{}); err != nil {
 		return driver.AzureUpdateMessageResult{}, err
 	}
 
@@ -147,12 +149,17 @@ func (m *Mock) UpdateMessage(
 
 		r.ownMessages()
 
+		now := m.opts.Clock.Now()
+		if err := checkStorageVisibility(visibilityTimeout, r.messages[i], now); err != nil {
+			return err
+		}
+
 		msg := r.updateMessage(i, func(msg *sbMessage) {
 			if body != nil {
 				msg.Body = *body
 			}
 
-			msg.VisibleAt = m.opts.Clock.Now().Add(seconds(visibilityTimeout))
+			msg.VisibleAt = now.Add(seconds(visibilityTimeout))
 			msg.ReceiptHandle = idgen.SyntheticGUID(idgen.GenerateID("sb-lock-"))
 		})
 
@@ -187,12 +194,41 @@ func (m *Mock) GetQueueMetadata(_ context.Context, queueURL string) (driver.Azur
 
 // SetQueueMetadata replaces the queue's user metadata (Azure Set Queue Metadata).
 func (m *Mock) SetQueueMetadata(_ context.Context, queueURL string, metadata map[string]string) error {
+	if err := checkMetadataNames(metadata); err != nil {
+		return err
+	}
+
 	meta := make(map[string]string, len(metadata))
 	for k, v := range metadata {
 		meta[k] = v
 	}
 
 	return m.editQueue(queueURL, func(qd *queueData) { qd.metadata = meta })
+}
+
+// checkMetadataNames rejects metadata keys that are not valid C# identifiers
+// (ASCII letter or underscore first, then letters, digits or underscores),
+// which Azure requires so metadata serializes cleanly as XML elements.
+func checkMetadataNames(metadata map[string]string) error {
+	for k := range metadata {
+		if k == "" {
+			return cerrors.NewReason(cerrors.InvalidArgument, "EmptyMetadataKey",
+				"The key for one of the metadata key-value pairs is empty.")
+		}
+
+		if !isValidMetadataName(k) {
+			return cerrors.NewReason(cerrors.InvalidArgument, "InvalidMetadata",
+				"The metadata specified is invalid. It has characters that are not permitted.")
+		}
+	}
+
+	return nil
+}
+
+var metadataNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+func isValidMetadataName(name string) bool {
+	return metadataNamePattern.MatchString(name)
 }
 
 const (
@@ -276,10 +312,28 @@ func (*Mock) StorageMessageTTL(ttl *int) (int, error) {
 	return *ttl, nil
 }
 
-func checkStorageVisibility(seconds int) error {
-	if seconds < 0 || seconds > maxStorageVisibility {
+// checkStorageVisibility refuses a visibility timeout outside the Queue Storage
+// range or one that would keep msg hidden past its expiry. A nil msg skips the
+// expiry check.
+func checkStorageVisibility(timeout int, msg *sbMessage, now time.Time) error {
+	if timeout < 0 || timeout > maxStorageVisibility {
 		return cerrors.NewReason(cerrors.InvalidArgument, reasonOutOfRangeParameter, "visibilitytimeout is out of range")
 	}
 
+	if msg != nil && !msg.ExpiresAt.IsZero() && now.Add(seconds(timeout)).After(msg.ExpiresAt) {
+		return cerrors.NewReason(cerrors.InvalidArgument, "InvalidQueryParameterValue",
+			"visibilitytimeout can't be later than the message expiry time")
+	}
+
 	return nil
+}
+
+// defaultAccountName names the storage account of a request that names none.
+const defaultAccountName = "cloudemu"
+
+// AccountName returns account, or the default account name when it is empty.
+//
+//cloudemu:nointercept reads no state, so there is nothing to record or fail
+func (*Mock) AccountName(account string) string {
+	return cmp.Or(account, defaultAccountName)
 }

@@ -41,6 +41,7 @@ const (
 //
 //nolint:gochecknoglobals // immutable lookup table.
 var tableProjectors = map[schema.GroupKind]func() *tableProjector{
+	{Group: appsv1.GroupName, Kind: "ControllerRevision"}:             controllerRevisionTableProjector,
 	{Group: appsv1.GroupName, Kind: "ReplicaSet"}:                     replicaSetTableProjector,
 	{Group: appsv1.GroupName, Kind: "StatefulSet"}:                    statefulSetTableProjector,
 	{Group: appsv1.GroupName, Kind: "DaemonSet"}:                      daemonSetTableProjector,
@@ -184,6 +185,36 @@ func replicaSetTableProjector() *tableProjector {
 			}
 		},
 	}
+}
+
+func controllerRevisionTableProjector() *tableProjector {
+	return &tableProjector{
+		columns: []metav1.TableColumnDefinition{
+			nameCol(),
+			col("Controller", "string"),
+			col("Revision", "string"),
+			ageCol(),
+		},
+		cells: func(u *unstructured.Unstructured, age string) []any {
+			return []any{u.GetName(), controllerName(u), uint64at(u, "revision"), age}
+		},
+	}
+}
+
+// controllerName is the owning controller as kubectl prints it, such as
+// statefulset.apps/db.
+func controllerName(u *unstructured.Unstructured) string {
+	ref := metav1.GetControllerOf(u)
+	if ref == nil {
+		return cellNone
+	}
+
+	kind := strings.ToLower(ref.Kind)
+	if group := schema.FromAPIVersionAndKind(ref.APIVersion, ref.Kind).Group; group != "" {
+		kind += "." + group
+	}
+
+	return kind + "/" + ref.Name
 }
 
 func statefulSetTableProjector() *tableProjector {
@@ -704,7 +735,20 @@ func numToString(v any) string {
 	}
 }
 
+// nodeStatus is the STATUS cell of a node. As in kubectl, a cordoned node adds
+// SchedulingDisabled to whatever its Ready condition says.
 func nodeStatus(u *unstructured.Unstructured) string {
+	status := nodeReadiness(u)
+
+	if cordoned, _, _ := unstructured.NestedBool(u.Object, "spec", "unschedulable"); cordoned {
+		status += ",SchedulingDisabled"
+	}
+
+	return status
+}
+
+// nodeReadiness is Ready or NotReady by the Ready condition, Unknown without one.
+func nodeReadiness(u *unstructured.Unstructured) string {
 	conds, _, _ := unstructured.NestedSlice(u.Object, "status", "conditions")
 	for _, raw := range conds {
 		c, ok := raw.(map[string]any)

@@ -2,12 +2,14 @@ package aks
 
 import (
 	"context"
+	"maps"
 	"sort"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/stackshy/cloudemu/v2/config"
+	cerrors "github.com/stackshy/cloudemu/v2/errors"
 	"github.com/stackshy/cloudemu/v2/services/aks/driver"
 )
 
@@ -289,6 +291,60 @@ func TestMaintenanceConfigLifecycle(t *testing.T) {
 	}
 }
 
+func TestMaintenanceConfigWeekDayValidation(t *testing.T) {
+	m := newTestMock()
+	ctx := context.Background()
+
+	_, err := m.CreateOrUpdateCluster(ctx, driver.ClusterInput{
+		ResourceGroup: "rg-1",
+		Name:          "k8s-1",
+	})
+	requireNoError(t, err)
+
+	for _, day := range []string{"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"} {
+		props := map[string]any{"timeInWeek": []any{map[string]any{"day": day}}}
+		if _, err := m.CreateOrUpdateMaintenanceConfig(ctx, "rg-1", "k8s-1", "valid", props); err != nil {
+			t.Fatalf("CreateOrUpdateMaintenanceConfig(%q): %v", day, err)
+		}
+	}
+
+	typed := map[string]any{"timeInWeek": []map[string]any{{"day": "Monday"}}}
+	if _, err := m.CreateOrUpdateMaintenanceConfig(ctx, "rg-1", "k8s-1", "valid-typed", typed); err != nil {
+		t.Fatalf("CreateOrUpdateMaintenanceConfig([]map[string]any): %v", err)
+	}
+
+	invalid := map[string]any{"timeInWeek": []any{map[string]any{"day": "Funday"}}}
+	if _, err := m.CreateOrUpdateMaintenanceConfig(ctx, "rg-1", "k8s-1", "invalid", invalid); cerrors.GetCode(err) != cerrors.InvalidArgument {
+		t.Fatalf("invalid day: err = %v, want InvalidArgument", err)
+	}
+
+	if _, err := m.GetMaintenanceConfig(ctx, "rg-1", "k8s-1", "invalid"); cerrors.GetCode(err) != cerrors.NotFound {
+		t.Fatalf("invalid config should not be stored: err = %v, want NotFound", err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		kind string
+	}{
+		{name: "invalid-weekly", kind: "weekly"},
+		{name: "invalid-relative-monthly", kind: "relativeMonthly"},
+	} {
+		props := map[string]any{
+			"maintenanceWindow": map[string]any{
+				"schedule": map[string]any{
+					tc.kind: map[string]any{"dayOfWeek": "Funday"},
+				},
+			},
+		}
+		if _, err := m.CreateOrUpdateMaintenanceConfig(ctx, "rg-1", "k8s-1", tc.name, props); cerrors.GetCode(err) != cerrors.InvalidArgument {
+			t.Fatalf("%s invalid dayOfWeek: err = %v, want InvalidArgument", tc.kind, err)
+		}
+		if _, err := m.GetMaintenanceConfig(ctx, "rg-1", "k8s-1", tc.name); cerrors.GetCode(err) != cerrors.NotFound {
+			t.Fatalf("%s invalid config should not be stored: err = %v, want NotFound", tc.kind, err)
+		}
+	}
+}
+
 func TestDeleteClusterCascades(t *testing.T) {
 	m := newTestMock()
 	ctx := context.Background()
@@ -521,4 +577,39 @@ func TestClusterFQDNFormat(t *testing.T) {
 	if updated.FQDN != c.FQDN {
 		t.Fatalf("FQDN changed across update: %q -> %q", c.FQDN, updated.FQDN)
 	}
+}
+
+func TestUpdateClusterTagsOmittedKeepsTags(t *testing.T) {
+	m := newTestMock()
+	ctx := context.Background()
+
+	_, err := m.CreateOrUpdateCluster(ctx, driver.ClusterInput{
+		Subscription:  "sub-1",
+		ResourceGroup: "rg-1",
+		Name:          "k8s-tags",
+		Location:      "eastus",
+		Tags:          map[string]string{"keep": "1"},
+		AgentPools:    []driver.AgentPoolInput{{Name: "system", Count: int32Ptr(1), VMSize: "Standard_D2s_v3", Mode: "System"}},
+	})
+	requireNoError(t, err)
+
+	check := func(tags map[string]string, want map[string]string) {
+		t.Helper()
+
+		updated, err := m.UpdateClusterTags(ctx, "rg-1", "k8s-tags", tags)
+		requireNoError(t, err)
+		if !maps.Equal(updated.Tags, want) {
+			t.Fatalf("updated tags = %v, want %v", updated.Tags, want)
+		}
+
+		got, err := m.GetCluster(ctx, "rg-1", "k8s-tags")
+		requireNoError(t, err)
+		if !maps.Equal(got.Tags, want) {
+			t.Fatalf("stored tags = %v, want %v", got.Tags, want)
+		}
+	}
+
+	check(nil, map[string]string{"keep": "1"})
+	check(map[string]string{"new": "2"}, map[string]string{"new": "2"})
+	check(map[string]string{}, map[string]string{})
 }

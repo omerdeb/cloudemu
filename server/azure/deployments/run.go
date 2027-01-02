@@ -9,6 +9,7 @@ import (
 
 	cerrors "github.com/stackshy/cloudemu/v2/errors"
 	template "github.com/stackshy/cloudemu/v2/internal/armtemplate"
+	"github.com/stackshy/cloudemu/v2/server/authctx"
 	"github.com/stackshy/cloudemu/v2/server/wire/azurearm"
 	"github.com/stackshy/cloudemu/v2/services/armdeployments/driver"
 )
@@ -190,16 +191,24 @@ func (h *Handler) prepare(r *http.Request, rt *route, req *deploymentRequest) (*
 		group = h.resourceGroupInfo(r, rt)
 	}
 
+	var deployerOID string
+	if p, ok := authctx.AzurePrincipalFrom(r.Context()); ok {
+		deployerOID = p.ObjectID
+	}
+
 	sess, err := tpl.NewSession(&template.Env{
-		Subscription:   rt.sub,
-		TenantID:       h.tenant,
-		ResourceGroup:  group.name(rt),
-		Location:       group.Location,
-		DeploymentName: rt.name,
-		Mode:           props.Mode,
-		Tags:           group.Tags,
-		Reader:         h.reader(r),
-		Start:          h.now(),
+		Subscription:     rt.sub,
+		TenantID:         h.tenant,
+		DeployerObjectID: deployerOID,
+		ResourceGroup:    group.name(rt),
+		Location:         group.Location,
+		DeploymentName:   rt.name,
+		Mode:             props.Mode,
+		Tags:             group.Tags,
+		Reader:           h.reader(r),
+		List:             h.listCaller(r),
+		Providers:        h.providerLookup(),
+		Start:            h.now(),
 	}, params)
 	if err != nil {
 		return nil, invalidTemplate(rt, err)
@@ -211,6 +220,28 @@ func (h *Handler) prepare(r *http.Request, rt *route, req *deploymentRequest) (*
 	}
 
 	return &prepared{req: req, template: tpl, session: sess, plan: plan, location: location}, nil
+}
+
+// providerLookup adapts the provider catalog to the template's providers()
+// function. It returns nil when no catalog is installed.
+func (h *Handler) providerLookup() template.ProviderLookup {
+	if h.catalog == nil {
+		return nil
+	}
+
+	return func(namespace string) (template.Provider, bool) {
+		p, ok := h.catalog.GetProvider(namespace)
+		if !ok {
+			return template.Provider{}, false
+		}
+
+		out := template.Provider{Namespace: p.Namespace, Types: make([]template.ProviderType, 0, len(p.ResourceTypes))}
+		for _, t := range p.ResourceTypes {
+			out.Types = append(out.Types, template.ProviderType{Name: t.Name, Locations: t.Locations, APIVersions: t.APIVersions})
+		}
+
+		return out, true
+	}
 }
 
 // invalidTemplate wraps a template failure in the InvalidTemplateDeployment

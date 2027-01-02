@@ -181,6 +181,32 @@ func TestContainerGroupsIsolatedAcrossResourceGroups(t *testing.T) {
 	doReq(t, srv.URL, http.MethodGet, groupURLInRG(otherRG, "shared")+apiVer, nil, http.StatusOK)
 }
 
+// TestContainerGroupNamesIgnoreCase reads and replaces a group in another letter
+// case of its resource group and name.
+func TestContainerGroupNamesIgnoreCase(t *testing.T) {
+	cloud := cloudemu.NewAzure(config.WithAzureSubscriptions(subID))
+	srv := httptest.NewServer(azureserver.New(azureserver.DriversFrom(cloud)))
+	t.Cleanup(srv.Close)
+	ensureRG(t, srv.URL, subID, rgName)
+
+	doReq(t, srv.URL, http.MethodPut, groupURL("cg1")+apiVer, strings.NewReader(createBody), http.StatusCreated)
+
+	upper := groupURLInRG(strings.ToUpper(rgName), "CG1") + apiVer
+	got := doReq(t, srv.URL, http.MethodGet, upper, nil, http.StatusOK)
+	put := doReq(t, srv.URL, http.MethodPut, upper, strings.NewReader(createBody), http.StatusOK)
+
+	for _, body := range [][]byte{got, put} {
+		var g struct{ ID, Name string }
+		if err := json.Unmarshal(body, &g); err != nil {
+			t.Fatal(err)
+		}
+
+		if g.ID != groupURL("cg1") || g.Name != "cg1" {
+			t.Errorf("group = %q %q, want it as created", g.ID, g.Name)
+		}
+	}
+}
+
 func TestNilEngineStaysSynthetic(t *testing.T) {
 	cloud := cloudemu.NewAzure(config.WithAzureSubscriptions(subID))
 	srv := httptest.NewServer(azureserver.New(azureserver.DriversFrom(cloud)))
@@ -213,6 +239,24 @@ func TestNilEngineStaysSynthetic(t *testing.T) {
 
 	if logs.Content != "" {
 		t.Fatalf("synthetic logs = %q, want empty", logs.Content)
+	}
+
+	// A container that is not in the group is an ARM not-found error.
+	errBody := doReq(t, srv.URL, http.MethodGet,
+		groupURL("cg2")+"/containers/nope/logs"+apiVer, nil, http.StatusNotFound)
+
+	var got struct {
+		Error struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(errBody, &got); err != nil {
+		t.Fatalf("decode error: %v", err)
+	}
+
+	if got.Error.Code != "ResourceNotFound" || got.Error.Message != `container "nope" not found in group "cg2"` {
+		t.Fatalf("logs of an unknown container: %s", errBody)
 	}
 }
 

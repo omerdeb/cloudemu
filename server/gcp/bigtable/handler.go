@@ -107,6 +107,11 @@ func parseRoute(path string) route {
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	rt := parseRoute(r.URL.Path)
 
+	if !rt.isResource && rt.verb != "" && !servesCollectionVerb(r.Method, &rt) {
+		unsupportedVerb(w, rt.verb)
+		return
+	}
+
 	switch rt.collection {
 	case "operations":
 		h.getOperation(w, r, &rt)
@@ -125,7 +130,23 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// servesCollectionVerb reports whether method and the route's :verb name a
+// custom method of its collection. Each resource handler checks its own verbs.
+func servesCollectionVerb(method string, rt *route) bool {
+	switch rt.collection + ":" + rt.verb {
+	case "tables:restore", "backups:copy":
+		return method == http.MethodPost
+	default:
+		return false
+	}
+}
+
 func (h *Handler) getOperation(w http.ResponseWriter, r *http.Request, rt *route) {
+	if rt.verb != "" {
+		unsupportedVerb(w, rt.verb)
+		return
+	}
+
 	if r.Method != http.MethodGet {
 		methodNotAllowed(w)
 		return
@@ -222,6 +243,10 @@ func (h *Handler) serveIamVerb(w http.ResponseWriter, r *http.Request, resource,
 	}
 
 	return true
+}
+
+func unsupportedVerb(w http.ResponseWriter, verb string) {
+	gcprest.WriteCErr(w, cerrors.New(cerrors.NotFound, "unsupported verb: "+verb))
 }
 
 func methodNotAllowed(w http.ResponseWriter) {
