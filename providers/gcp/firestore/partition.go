@@ -12,6 +12,10 @@ import (
 //
 //nolint:gocritic // hugeParam: the query is a value like every other driver input.
 func (m *Mock) PartitionQuery(ctx context.Context, query driver.FirestoreQuery, count int) ([]string, error) {
+	if err := checkQueryArrays(&query); err != nil {
+		return nil, err
+	}
+
 	if err := m.CheckDatabase(query.Project, query.Database); err != nil {
 		return nil, err
 	}
@@ -57,7 +61,7 @@ func validatePartitionQuery(q *driver.FirestoreQuery, count int) error {
 }
 
 func hasUnpartitionableClause(q *driver.FirestoreQuery) bool {
-	bounded := q.StartAt != nil || q.EndAt != nil || q.Limit != 0 || q.Offset != 0
+	bounded := q.StartAt != nil || q.EndAt != nil || q.HasLimit || q.Limit != 0 || q.Offset != 0
 
 	return bounded || q.Where != nil || q.Select != nil
 }

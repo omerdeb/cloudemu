@@ -10,6 +10,7 @@ import (
 	"cmp"
 	"context"
 	"maps"
+	"strings"
 	"sync"
 
 	"github.com/stackshy/cloudemu/v2/config"
@@ -97,9 +98,9 @@ func New(opts *config.Options) *Mock {
 // (subscriptionId, resourceGroupName, and containerGroupName are all required
 // path segments), so a group named "cg1" in one resource group must never
 // collide with (or be overwritten/leaked to) a same-named group in another
-// resource group or subscription.
+// resource group or subscription. Azure ignores the letter case of all three.
 func groupKey(subscription, resourceGroup, name string) string {
-	return subscription + "/" + resourceGroup + "/" + name
+	return strings.ToLower(subscription + "/" + resourceGroup + "/" + name)
 }
 
 // CreateContainerGroup creates the group, replacing any existing group of the
@@ -115,9 +116,11 @@ func (m *Mock) CreateContainerGroup(ctx context.Context, cfg driver.ContainerGro
 	release := m.engineOps.HoldKeys(ctx, key)
 	defer release()
 
-	// Replacing an existing group tears down its prior engine workload first.
+	// Replacing an existing group tears down its prior engine workload first. The
+	// group keeps the spelling it was created with.
 	if prev, ok := m.groups.Get(key); ok {
 		m.stopWorkload(ctx, prev)
+		cfg.Name, cfg.Scope = prev.group.Name, prev.group.Scope
 	}
 
 	group := driver.ContainerGroup{
@@ -207,9 +210,9 @@ func (m *Mock) restartOnFailure(
 	return handle, statuses, nil
 }
 
-// UpdateContainerGroupTags merges tags into an existing group and returns it,
-// leaving the running workload untouched (ARM "Container Groups - Update" is a
-// PATCH that updates a group's tags).
+// UpdateContainerGroupTags updates an existing group's tags and returns it,
+// leaving the running workload untouched. Nil tags keep the stored set, an
+// empty non-nil map clears it, and non-empty tags merge into it.
 func (m *Mock) UpdateContainerGroupTags(
 	_ context.Context, subscription, resourceGroup, name string, tags map[string]string,
 ) (*driver.ContainerGroup, error) {
@@ -225,13 +228,22 @@ func (m *Mock) UpdateContainerGroupTags(
 
 	data := stored.Clone()
 
-	merged := make(map[string]string, len(data.group.Tags)+len(tags))
-	maps.Copy(merged, data.group.Tags)
-	maps.Copy(merged, tags)
+	var nextTags map[string]string
+
+	switch {
+	case tags == nil:
+		nextTags = data.group.Tags
+	case len(tags) == 0:
+		nextTags = map[string]string{}
+	default:
+		nextTags = make(map[string]string, len(data.group.Tags)+len(tags))
+		maps.Copy(nextTags, data.group.Tags)
+		maps.Copy(nextTags, tags)
+	}
 
 	// A stored group is never changed in place: readers may hold it.
 	next := *data
-	next.group.Tags = merged
+	next.group.Tags = nextTags
 
 	m.groups.Set(key, &next)
 
@@ -316,11 +328,15 @@ func (m *Mock) ListContainerGroups(_ context.Context, filter scope.Scope) ([]dri
 
 // ContainerLogs returns the engine-captured output for one container in the
 // group scoped to subscription and resourceGroup. It is empty for a group
-// that never ran on an engine.
+// that never ran on an engine, and NotFound when the group has no such container.
 func (m *Mock) ContainerLogs(ctx context.Context, subscription, resourceGroup, group, container string, tail int) (string, error) {
 	data, ok := m.groups.Get(groupKey(subscription, resourceGroup, group))
 	if !ok {
 		return "", cerrors.Newf(cerrors.NotFound, "container group %q not found", group)
+	}
+
+	if !containerExists(&data.group, container) {
+		return "", cerrors.Newf(cerrors.NotFound, "container %q not found in group %q", container, group)
 	}
 
 	if !data.engineBacked {

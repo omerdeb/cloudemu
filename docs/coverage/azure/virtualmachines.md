@@ -128,6 +128,12 @@ AzureGalleries is an optional Azure-only capability for Azure Compute
 - `PutGalleryImage`: PutGalleryImage creates or replaces an image definition. The gallery
 - `PutGalleryImageVersion`: PutGalleryImageVersion creates or replaces a version. The image
 
+### AzureLocations
+
+AzureLocations knows the region an Azure resource is in.
+
+- `ResourceLocation`: ResourceLocation returns requested, or the default region when it is empty.
+
 ### AzureNamedStorage
 
 AzureNamedStorage are the Azure calls that find a disk, snapshot or image by
@@ -144,6 +150,12 @@ AzureNamedStorage are the Azure calls that find a disk, snapshot or image by
 AzureNamedVMs finds a virtual machine by its ARM name. Case does not matter,
 
 - `FindVM`
+
+### AzureOperations
+
+AzureOperations exposes the Microsoft.Compute provider operations catalog.
+
+- `ListOperations`: ListOperations returns the Microsoft.Compute provider operations catalog.
 
 ### AzurePlatformImages
 
@@ -164,6 +176,13 @@ AzureProximityPlacementGroups is an optional Azure-only capability for
 - `ListProximityPlacementGroups`: ListProximityPlacementGroups lists the groups of a subscription,
 - `PutProximityPlacementGroup`: PutProximityPlacementGroup creates or replaces the group. An unknown
 
+### AzureRunCommands
+
+AzureRunCommands is an OPTIONAL capability, discovered by type assertion: the
+
+- `GetRunCommand`: GetRunCommand returns one command with its script, or NotFound.
+- `ListRunCommands`
+
 ### AzureSSHKeyUpdater
 
 AzureSSHKeyUpdater is an optional Azure-only capability for the sshPublicKeys
@@ -174,10 +193,12 @@ AzureSSHKeyUpdater is an optional Azure-only capability for the sshPublicKeys
 
 AzureScopedSSHKeys are the calls on an SSH public key, whose name is unique
 
+- `CreateOrUpdateKeyPairScoped`: CreateOrUpdateKeyPairScoped is the ARM PUT create-or-update as one
 - `DeleteKeyPairScoped`
+- `GenerateKeyPairOfType`: GenerateKeyPairOfType is GenerateKeyPairScoped for a key of the given
 - `GenerateKeyPairScoped`
 - `GetKeyPairScoped`
-- `UpdateKeyPairScoped`
+- `UpdateKeyPairScoped`: UpdateKeyPairScoped updates the key and/or replaces its tags. A nil
 
 ### AzureSnapshotController
 
@@ -214,6 +235,22 @@ AzureVMDeleter is an optional Azure-only capability that removes VMs
 
 - `DeleteInstances`
 
+### AzureVMDeployment
+
+AzureVMDeployment are the rules of an ARM virtual machine call that a plain
+
+- `CaptureDisk`: CaptureDisk fills in the VHD prefix and OS type of a capture template.
+- `CheckVMBody`: CheckVMBody refuses a body without a required property.
+- `VMDiskConfig`: VMDiskConfig is the volume to create for one disk of a VM. An Attach
+
+### AzureVMExtensionImages
+
+AzureVMExtensionImages is an OPTIONAL, type-asserted capability implemented
+
+- `GetExtensionImageVersion`: GetExtensionImageVersion returns the image of one version.
+- `ListExtensionImageTypes`: ListExtensionImageTypes returns the extension types a publisher offers,
+- `ListExtensionImageVersions`: ListExtensionImageVersions returns the published versions of one
+
 ### AzureVMExtensions
 
 AzureVMExtensions is an optional Azure-only capability for VM extensions.
@@ -231,7 +268,7 @@ ConsoleReader is an optional capability a Compute implementation may provide
 
 ### ImageTagUpdater
 
-ImageTagUpdater is an optional capability for replacing the tag set of an
+ImageTagUpdater is an optional capability for updating the user tags of an
 
 - `UpdateImageTags`
 

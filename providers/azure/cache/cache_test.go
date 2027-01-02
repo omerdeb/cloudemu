@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/stackshy/cloudemu/v2/config"
+	"github.com/stackshy/cloudemu/v2/errors"
 	"github.com/stackshy/cloudemu/v2/services/cache/driver"
 	"github.com/stackshy/cloudemu/v2/services/scope"
 	"github.com/stretchr/testify/assert"
@@ -84,6 +85,27 @@ func TestCreateCacheDefaults(t *testing.T) {
 
 	assert.Equal(t, "redis", info.Engine)
 	assert.Equal(t, "Standard_C1", info.NodeType)
+}
+
+func TestCacheRefusesLowerPricingTier(t *testing.T) {
+	ctx := context.Background()
+	at := scope.Scope{Subscription: "sub", ResourceGroup: "rg"}
+	for _, tc := range []struct{ from, to string }{{"Premium", "Standard"}, {"Standard", "Basic"}} {
+		t.Run(tc.from+" to "+tc.to, func(t *testing.T) {
+			m, _ := newTestMock()
+			before, err := m.CreateCache(ctx, driver.CacheConfig{Name: "scale", Scope: at, SKUName: tc.from})
+			require.NoError(t, err)
+			change := driver.CacheConfig{Name: "scale", Scope: at, SKUName: tc.to, Tags: map[string]string{"changed": "yes"}}
+			_, err = m.UpdateCacheInScope(ctx, change)
+			require.True(t, errors.IsInvalidArgument(err), "PATCH returned %v", err)
+			_, err = m.ReplaceCacheInScope(ctx, change)
+			require.True(t, errors.IsInvalidArgument(err), "PUT returned %v", err)
+			after, err := m.GetCacheInScope(ctx, "scale", at)
+			require.NoError(t, err)
+			assert.Equal(t, before.NodeType, after.NodeType)
+			assert.Equal(t, before.Tags, after.Tags)
+		})
+	}
 }
 
 func TestCreateCacheCustomValues(t *testing.T) {
@@ -531,4 +553,39 @@ func TestCreateCacheKeepsExplicitProperties(t *testing.T) {
 	require.NotNil(t, info.EnableNonSSLPort)
 	assert.True(t, *info.EnableNonSSLPort)
 	assert.Equal(t, "Disabled", info.PublicNetworkAccess)
+}
+
+func TestCreateCacheSetsARN(t *testing.T) {
+	ctx := context.Background()
+	opts := config.NewOptions(
+		config.WithClock(config.NewFakeClock(time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC))),
+		config.WithRegion("eastus"),
+		config.WithAccountID("sub-default"),
+	)
+	m := New(opts)
+
+	scoped, err := m.CreateCache(ctx, driver.CacheConfig{
+		Name:  "redis12345",
+		Scope: scope.Scope{Subscription: "sub-1", ResourceGroup: "rg1"},
+	})
+	require.NoError(t, err)
+
+	wantScoped := "/subscriptions/sub-1/resourceGroups/rg1/providers/Microsoft.Cache/redis/redis12345"
+	assert.Equal(t, wantScoped, scoped.ARN)
+
+	got, err := m.GetCache(ctx, "redis12345")
+	require.NoError(t, err)
+	assert.Equal(t, wantScoped, got.ARN)
+
+	unscoped, err := m.CreateCache(ctx, driver.CacheConfig{Name: "plain"})
+	require.NoError(t, err)
+
+	wantUnscoped := "/subscriptions/sub-default/resourceGroups/default/providers/Microsoft.Cache/redis/plain"
+	assert.Equal(t, wantUnscoped, unscoped.ARN)
+
+	listed, err := m.ListCaches(ctx, scope.Scope{})
+	require.NoError(t, err)
+	require.Len(t, listed, 2)
+	assert.Equal(t, wantUnscoped, listed[0].ARN)
+	assert.Equal(t, wantScoped, listed[1].ARN)
 }

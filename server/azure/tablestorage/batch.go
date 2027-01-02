@@ -58,7 +58,7 @@ func (h *Handler) batch(w http.ResponseWriter, r *http.Request, account string) 
 }
 
 // parseBatch decodes the multipart batch body into an ordered op list and the
-// (single) target table name.
+// table name of the first one.
 func parseBatch(w http.ResponseWriter, r *http.Request, account string) ([]driver.BatchOp, string, error) {
 	changeset, err := changesetReader(w, r)
 	if err != nil {
@@ -90,16 +90,17 @@ func parseBatch(w http.ResponseWriter, r *http.Request, account string) ([]drive
 			return nil, "", oerr
 		}
 
+		// A path-style change set addresses its entities as /{account}/{table}(…).
+		if account != "" {
+			opTable = strings.TrimPrefix(opTable, account+"/")
+		}
+
 		if table == "" {
 			table = opTable
 		}
 
+		op.Table = tableKey(account, opTable)
 		ops = append(ops, op)
-	}
-
-	// A path-style change set addresses its entities as /{account}/{table}(…).
-	if account != "" {
-		table = strings.TrimPrefix(table, account+"/")
 	}
 
 	return ops, table, nil
@@ -147,12 +148,20 @@ func boundaryOf(contentType string) (string, error) {
 // The multipart reader has already stripped the part's MIME headers, so raw is
 // the embedded HTTP request ("POST … HTTP/1.1\r\n<headers>\r\n\r\n<body>").
 func parseInnerRequest(raw []byte) (driver.BatchOp, string, error) {
-	req, err := http.ReadRequest(bufio.NewReader(bytes.NewReader(raw)))
+	br := bufio.NewReader(bytes.NewReader(raw))
+
+	req, err := http.ReadRequest(br)
 	if err != nil {
 		return driver.BatchOp{}, "", fmt.Errorf("malformed inner request: %w", err)
 	}
 
 	bodyBytes, err := io.ReadAll(req.Body)
+	if err == nil && len(bodyBytes) == 0 && req.ContentLength <= 0 {
+		// The Azure JSON batch example puts no Content-Length on a part:
+		// the body runs to the end of the part.
+		bodyBytes, err = io.ReadAll(br)
+		bodyBytes = bytes.TrimRight(bodyBytes, "\r\n")
+	}
 	if err != nil {
 		return driver.BatchOp{}, "", err
 	}
@@ -237,12 +246,12 @@ func pick(ifMatch string, whenSet, whenUnset driver.BatchOpType) driver.BatchOpT
 }
 
 func decodeEntity(body []byte) (driver.Entity, error) {
-	var ent driver.Entity
-	if err := json.Unmarshal(body, &ent); err != nil {
+	ent, err := decodeEntityJSON(body)
+	if err != nil {
 		return nil, fmt.Errorf("malformed entity in change set: %w", err)
 	}
 
-	return ent, nil
+	return driver.Entity(ent), nil
 }
 
 // changeSet is a rendered change-set multipart document plus its boundary.

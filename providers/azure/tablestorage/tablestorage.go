@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -40,6 +41,10 @@ const (
 	// edmInt64 is the OData type for a 64-bit integer, which Azure encodes on the
 	// wire as a JSON string alongside an odataTypeSuffix companion.
 	edmInt64 = "Edm.Int64"
+
+	// edmDouble marks a JSON number as floating point even when its value is
+	// whole and its canonical JSON representation has no decimal point.
+	edmDouble = "Edm.Double"
 )
 
 // storedEntity is one row plus its server-maintained system properties.
@@ -262,8 +267,24 @@ func (m *Mock) updateLocked(
 	if mode == driver.UpdateModeReplace {
 		existing.props = sanitize(entity)
 	} else {
-		for k, v := range sanitize(entity) {
+		incoming := sanitize(entity)
+		for k, v := range incoming {
 			existing.props[k] = v
+
+			if !strings.HasSuffix(k, odataTypeSuffix) {
+				if _, hasType := incoming[k+odataTypeSuffix]; !hasType {
+					switch v.(type) {
+					case int64:
+						existing.props[k+odataTypeSuffix] = edmInt64
+					case time.Time:
+						existing.props[k+odataTypeSuffix] = "Edm.DateTime"
+					case []byte:
+						existing.props[k+odataTypeSuffix] = "Edm.Binary"
+					default:
+						delete(existing.props, k+odataTypeSuffix)
+					}
+				}
+			}
 		}
 	}
 
@@ -275,6 +296,10 @@ func (m *Mock) updateLocked(
 
 // DeleteEntity removes an entity, honoring the If-Match precondition.
 func (m *Mock) DeleteEntity(_ context.Context, table, partitionKey, rowKey, ifMatch string) error {
+	if err := requireDeleteIfMatch(ifMatch); err != nil {
+		return err
+	}
+
 	td, err := m.table(table)
 	if err != nil {
 		return err
@@ -300,6 +325,16 @@ func deleteLocked(td *tableData, partitionKey, rowKey, ifMatch string) error {
 	}
 
 	delete(td.entities, key)
+
+	return nil
+}
+
+// requireDeleteIfMatch rejects an unconditional delete. Azure requires an
+// If-Match header; "*" is the explicit wildcard for an unconditional delete.
+func requireDeleteIfMatch(ifMatch string) error {
+	if ifMatch == "" {
+		return errors.New(errors.InvalidArgument, "the If-Match header is required for Delete Entity")
+	}
 
 	return nil
 }
@@ -332,17 +367,30 @@ func (se *storedEntity) render() driver.Entity {
 	return out
 }
 
-// sanitize copies caller properties, dropping reserved system keys so they can
-// never be spoofed into the store.
+// sanitize copies caller properties, dropping reserved system keys and null
+// values (along with any @odata.type companion for a null property) so they are
+// never persisted into the store.
 func sanitize(e driver.Entity) driver.Entity {
 	out := make(driver.Entity, len(e))
 
 	for k, v := range e {
+		if v == nil {
+			continue
+		}
+
 		switch k {
 		case timestampProp, etagProp, "odata.metadata", "odata.editLink", "odata.id", "odata.type":
 			continue
 		default:
 			out[k] = v
+		}
+	}
+
+	for k := range out {
+		if base, ok := strings.CutSuffix(k, odataTypeSuffix); ok {
+			if v, wasSet := e[base]; wasSet && v == nil {
+				delete(out, k)
+			}
 		}
 	}
 
@@ -358,18 +406,41 @@ func sanitize(e driver.Entity) driver.Entity {
 func coerceEDMTypes(e driver.Entity) {
 	for k, v := range e {
 		edmType, _ := e[k+odataTypeSuffix].(string)
-		if edmType != edmInt64 {
-			continue
-		}
 
-		s, ok := v.(string)
-		if !ok {
-			continue
-		}
+		switch edmType {
+		case edmInt64:
+			s, ok := v.(string)
+			if !ok {
+				continue
+			}
 
-		if n, err := strconv.ParseInt(s, 10, 64); err == nil {
-			e[k] = n
+			if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+				e[k] = n
+			}
+		case edmDouble:
+			if n, ok := edmDoubleValue(v); ok {
+				e[k] = n
+			}
 		}
+	}
+}
+
+func edmDoubleValue(v any) (float64, bool) {
+	switch n := v.(type) {
+	case float64:
+		return n, true
+	case int:
+		return float64(n), true
+	case int32:
+		return float64(n), true
+	case int64:
+		return float64(n), true
+	case json.Number:
+		f, err := strconv.ParseFloat(n.String(), 64)
+
+		return f, err == nil
+	default:
+		return 0, false
 	}
 }
 
@@ -418,9 +489,16 @@ func (td *tableData) sortedEntities() []*storedEntity {
 	return out
 }
 
+const maxQueryPageSize = 1000
+
 // page applies partition restriction, filter, continuation, $top and $select
 // to the ordered entities, returning one result page.
 func page(ordered []*storedEntity, opts *driver.QueryOptions, pred predicate) driver.QueryResult {
+	limit := opts.Top
+	if limit <= 0 || limit > maxQueryPageSize {
+		limit = maxQueryPageSize
+	}
+
 	var res driver.QueryResult
 
 	for _, se := range ordered {
@@ -439,7 +517,7 @@ func page(ordered []*storedEntity, opts *driver.QueryOptions, pred predicate) dr
 			continue
 		}
 
-		if opts.Top > 0 && len(res.Entities) == opts.Top {
+		if len(res.Entities) == limit {
 			res.NextPartitionKey = pk
 			res.NextRowKey = rk
 
@@ -488,7 +566,11 @@ func (m *Mock) ApplyBatch(_ context.Context, table string, ops []driver.BatchOp)
 		return nil, errors.New(errors.InvalidArgument, "change set exceeds 100 operations")
 	}
 
-	if err := checkBatchEntities(ops); err != nil {
+	if err := checkBatchEntities(table, ops); err != nil {
+		return nil, err
+	}
+
+	if err := checkBatchDeleteIfMatch(ops); err != nil {
 		return nil, err
 	}
 
@@ -523,12 +605,17 @@ func (m *Mock) ApplyBatch(_ context.Context, table string, ops []driver.BatchOp)
 }
 
 // checkBatchEntities enforces the rules of an entity group transaction: every op
-// targets the same partition, and an entity appears at most once.
+// targets the same table and partition, and an entity appears at most once.
 // https://learn.microsoft.com/en-us/rest/api/storageservices/performing-entity-group-transactions
-func checkBatchEntities(ops []driver.BatchOp) error {
+func checkBatchEntities(table string, ops []driver.BatchOp) error {
 	seen := make(map[string]struct{}, len(ops))
 
 	for i := range ops {
+		// Table names are case-insensitive.
+		if ops[i].Table != "" && !strings.EqualFold(ops[i].Table, table) {
+			return errors.New(errors.InvalidArgument, "all commands in a batch transaction must operate on the same table")
+		}
+
 		if ops[i].PartitionKey != ops[0].PartitionKey {
 			return errors.NewReason(errors.InvalidArgument, driver.ReasonBatchPartitions,
 				"all commands in a batch transaction must operate on the same partition key")
@@ -540,6 +627,22 @@ func checkBatchEntities(ops []driver.BatchOp) error {
 		}
 
 		seen[ops[i].RowKey] = struct{}{}
+	}
+
+	return nil
+}
+
+// checkBatchDeleteIfMatch rejects a change set whose delete omits If-Match. The
+// returned BatchFailure identifies the offending operation before any op runs.
+func checkBatchDeleteIfMatch(ops []driver.BatchOp) error {
+	for i := range ops {
+		if ops[i].Type != driver.BatchDelete {
+			continue
+		}
+
+		if err := requireDeleteIfMatch(ops[i].IfMatch); err != nil {
+			return errors.WithDetail(err, driver.BatchFailure{Index: i})
+		}
 	}
 
 	return nil

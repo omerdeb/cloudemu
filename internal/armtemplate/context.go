@@ -10,18 +10,50 @@ import (
 // deployed resource with the given id, read at apiVersion.
 type ReferenceReader func(resourceID, apiVersion string) (map[string]any, error)
 
+// ListCaller resolves listKeys() and other list*() functions: it calls the
+// named POST action on the deployed resource at apiVersion with an optional
+// JSON body.
+type ListCaller func(resourceID, action, apiVersion string, body map[string]any) (map[string]any, error)
+
+// ProviderType is one resource type of a resource provider, as providers()
+// reports it: the type name relative to the namespace, its locations and its
+// api-versions, newest first.
+type ProviderType struct {
+	Name        string
+	Locations   []string
+	APIVersions []string
+}
+
+// Provider is a resource provider and its resource types, as providers()
+// reports it.
+type Provider struct {
+	Namespace string
+	Types     []ProviderType
+}
+
+// ProviderLookup returns the resource provider a namespace names, matched in
+// any case. providers() fails when it reports false.
+type ProviderLookup func(namespace string) (Provider, bool)
+
 // Env is the deployment scope a template is evaluated in.
 type Env struct {
-	Subscription   string
-	TenantID       string
-	ResourceGroup  string
-	Location       string
-	DeploymentName string
-	Mode           string
+	Subscription     string
+	TenantID         string
+	ManagementGroup  string
+	DeployerObjectID string
+	DeployerUPN      string
+	ResourceGroup    string
+	Location         string
+	DeploymentName   string
+	Mode             string
 	// Tags are the resource group's tags, returned by resourceGroup().tags.
 	Tags map[string]string
 	// Reader backs reference(); nil makes reference() fail.
 	Reader ReferenceReader
+	// List backs listKeys() and other list*() functions; nil makes them fail.
+	List ListCaller
+	// Providers backs providers(); nil makes providers() fail.
+	Providers ProviderLookup
 	// Start is when the deployment started; utcNow() returns it, as every
 	// utcNow() in one ARM deployment reads the same time.
 	Start time.Time
@@ -42,6 +74,27 @@ type Context struct {
 	resolving map[string]bool
 	frames    []copyFrame
 	index     resourceIndex
+	lambdas   []map[string]any
+}
+
+func (c *Context) pushLambda(vars map[string]any) {
+	c.lambdas = append(c.lambdas, vars)
+}
+
+func (c *Context) popLambda() {
+	c.lambdas = c.lambdas[:len(c.lambdas)-1]
+}
+
+func (c *Context) lambdaVar(name string) (any, bool) {
+	for i := len(c.lambdas) - 1; i >= 0; i-- {
+		for k, v := range c.lambdas[i] {
+			if strings.EqualFold(k, name) {
+				return v, true
+			}
+		}
+	}
+
+	return nil, false
 }
 
 // resourceIndex resolves the name of a resource declared in the template to
@@ -101,7 +154,7 @@ func (c *Context) variable(name string) (any, error) {
 	)
 
 	if loop, isCopy := def.(copyVariable); isCopy {
-		v, err = c.evalVariableCopy(loop)
+		v, err = c.evalCopy(loop.name, loop.count, loop.input)
 	} else {
 		v, err = c.evalValue(def)
 	}
@@ -115,8 +168,10 @@ func (c *Context) variable(name string) (any, error) {
 	return v, nil
 }
 
-func (c *Context) evalVariableCopy(loop copyVariable) (any, error) {
-	count, err := c.copyCount(loop.count)
+// evalCopy evaluates input once for each iteration of a copy loop. copyIndex()
+// names the loop by name, which is empty for an output.
+func (c *Context) evalCopy(name string, rawCount, input any) (any, error) {
+	count, err := c.copyCount(rawCount)
 	if err != nil {
 		return nil, err
 	}
@@ -124,9 +179,9 @@ func (c *Context) evalVariableCopy(loop copyVariable) (any, error) {
 	items := make([]any, 0, count)
 
 	for i := range count {
-		c.pushFrame(loop.name, i)
+		c.pushFrame(name, i)
 
-		item, ierr := c.evalValue(loop.input)
+		item, ierr := c.evalValue(input)
 
 		c.popFrame()
 

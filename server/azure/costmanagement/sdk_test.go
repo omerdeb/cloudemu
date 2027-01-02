@@ -4,8 +4,10 @@ package costmanagement_test
 
 import (
 	"context"
+	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/arm"
@@ -17,6 +19,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/stackshy/cloudemu/v2"
+	"github.com/stackshy/cloudemu/v2/config"
 	"github.com/stackshy/cloudemu/v2/internal/sdkconfig"
 	azureserver "github.com/stackshy/cloudemu/v2/server/azure"
 	computedriver "github.com/stackshy/cloudemu/v2/services/compute/driver"
@@ -31,11 +34,27 @@ const subscriptionScope = "subscriptions/123456789012"
 func newCostClient(t *testing.T) *armcostmanagement.QueryClient {
 	t.Helper()
 
+	return newCostClientWith(t, nil, nil)
+}
+
+// newTaggedCostClient seeds the same estate with env=dev tags and a fixed clock.
+func newTaggedCostClient(t *testing.T) *armcostmanagement.QueryClient {
+	t.Helper()
+
+	clock := config.NewFakeClock(time.Date(2026, 3, 5, 13, 0, 0, 0, time.UTC))
+
+	return newCostClientWith(t, []config.Option{config.WithClock(clock)}, map[string]string{"env": "dev"})
+}
+
+// newCostClientWith builds the client over an estate whose VMs carry tags.
+func newCostClientWith(t *testing.T, opts []config.Option, tags map[string]string) *armcostmanagement.QueryClient {
+	t.Helper()
+
 	ctx := context.Background()
-	cloudP := cloudemu.NewAzure()
+	cloudP := cloudemu.NewAzure(opts...)
 
 	_, err := cloudP.VirtualMachines.RunInstances(ctx, computedriver.InstanceConfig{
-		InstanceType: "Standard_D2s_v3", OSType: "Linux",
+		InstanceType: "Standard_D2s_v3", OSType: "Linux", Tags: tags,
 	}, 2)
 	require.NoError(t, err)
 
@@ -58,7 +77,7 @@ func newCostClient(t *testing.T) *armcostmanagement.QueryClient {
 		},
 	}
 
-	opts := &arm.ClientOptions{
+	clientOpts := &arm.ClientOptions{
 		ClientOptions: azcore.ClientOptions{
 			Cloud:     myCloud,
 			Transport: ts.Client(),
@@ -66,7 +85,7 @@ func newCostClient(t *testing.T) *armcostmanagement.QueryClient {
 		},
 	}
 
-	client, err := armcostmanagement.NewQueryClient(sdkconfig.AzureCredential(), opts)
+	client, err := armcostmanagement.NewQueryClient(sdkconfig.AzureCredential(), clientOpts)
 	require.NoError(t, err)
 
 	return client
@@ -206,6 +225,69 @@ func TestQueryUsage_GroupByServiceName(t *testing.T) {
 	assert.GreaterOrEqual(t, len(labels), 2, "VM + public IP span two service groups")
 }
 
+// TestQueryUsage_GroupByTagKey proves a TagKey grouping reads the resource tag
+// value and returns Azure's fixed TagKey and TagValue columns, with null for an
+// untagged resource.
+func TestQueryUsage_GroupByTagKey(t *testing.T) {
+	client := newTaggedCostClient(t)
+
+	resp, err := client.Usage(context.Background(), subscriptionScope, armcostmanagement.QueryDefinition{
+		Type:      to.Ptr(armcostmanagement.ExportTypeActualCost),
+		Timeframe: to.Ptr(armcostmanagement.TimeframeTypeMonthToDate),
+		Dataset: &armcostmanagement.QueryDataset{
+			Aggregation: sumAggregation(),
+			Grouping: []*armcostmanagement.QueryGrouping{
+				{Type: to.Ptr(armcostmanagement.QueryColumnType("TagKey")), Name: to.Ptr("env")},
+			},
+		},
+	}, nil)
+	require.NoError(t, err)
+	require.NotNil(t, resp.Properties)
+
+	cols := resp.Properties.Columns
+	rows := resp.Properties.Rows
+
+	names := make([]string, 0, len(cols))
+	for _, c := range cols {
+		require.NotNil(t, c.Name)
+		names = append(names, *c.Name)
+	}
+	assert.Equal(t, []string{"Cost", "TagKey", "TagValue", "Currency"}, names)
+
+	costIdx := columnIndex(cols, "Cost")
+	tagKeyIdx := columnIndex(cols, "TagKey")
+	tagValueIdx := columnIndex(cols, "TagValue")
+	currencyIdx := columnIndex(cols, "Currency")
+	require.GreaterOrEqual(t, costIdx, 0)
+	require.GreaterOrEqual(t, tagKeyIdx, 0, "grouping by tag key must add TagKey")
+	require.GreaterOrEqual(t, tagValueIdx, 0, "grouping by tag key must add TagValue")
+	require.GreaterOrEqual(t, currencyIdx, 0)
+
+	seenDev := false
+	seenUntagged := false
+	for _, row := range rows {
+		require.Len(t, row, 4)
+		assert.Equal(t, "env", row[tagKeyIdx])
+		assert.Equal(t, "USD", row[currencyIdx])
+
+		c, ok := row[costIdx].(float64)
+		require.True(t, ok, "cost value is %T, want number", row[costIdx])
+		assert.Positive(t, c)
+
+		switch row[tagValueIdx] {
+		case "dev":
+			seenDev = true
+		case nil:
+			seenUntagged = true
+		default:
+			t.Errorf("unexpected TagValue %v", row[tagValueIdx])
+		}
+	}
+
+	assert.True(t, seenDev, "expected a dev group from the tagged VMs")
+	assert.True(t, seenUntagged, "expected an untagged group from the public IP")
+}
+
 // TestQueryUsage_GranularAndGrouped pins the exact column order for a query that
 // sets BOTH a granularity and a grouping. Real Cost Management orders the
 // columns cost → grouping dimension(s) → date → Currency, and every row matches
@@ -254,5 +336,49 @@ func TestQueryUsage_GranularAndGrouped(t *testing.T) {
 		assert.True(t, ok, "col 2 (UsageDate) is %T, want number", row[2])
 
 		assert.Equal(t, "USD", row[3], "col 3 must be the currency")
+	}
+}
+
+// TestSDKQueryUsageValidation sends invalid queries through the real
+// armcostmanagement SDK and checks the 400 InvalidParameter response.
+func TestSDKQueryUsageValidation(t *testing.T) {
+	client := newCostClient(t)
+
+	for _, tc := range []struct {
+		name string
+		def  armcostmanagement.QueryDefinition
+	}{
+		{
+			"unknown type",
+			armcostmanagement.QueryDefinition{
+				Type:      to.Ptr(armcostmanagement.ExportType("Bogus")),
+				Timeframe: to.Ptr(armcostmanagement.TimeframeTypeMonthToDate),
+				Dataset:   &armcostmanagement.QueryDataset{},
+			},
+		},
+		{
+			"unknown timeframe",
+			armcostmanagement.QueryDefinition{
+				Type:      to.Ptr(armcostmanagement.ExportTypeActualCost),
+				Timeframe: to.Ptr(armcostmanagement.TimeframeType("Never")),
+				Dataset:   &armcostmanagement.QueryDataset{},
+			},
+		},
+		{
+			"missing dataset",
+			armcostmanagement.QueryDefinition{
+				Type:      to.Ptr(armcostmanagement.ExportTypeActualCost),
+				Timeframe: to.Ptr(armcostmanagement.TimeframeTypeMonthToDate),
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := client.Usage(context.Background(), subscriptionScope, tc.def, nil)
+
+			var responseErr *azcore.ResponseError
+			require.ErrorAs(t, err, &responseErr)
+			assert.Equal(t, http.StatusBadRequest, responseErr.StatusCode)
+			assert.Equal(t, "InvalidParameter", responseErr.ErrorCode)
+		})
 	}
 }

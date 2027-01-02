@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/stackshy/cloudemu/v2/services/azureidentity"
 	"github.com/stackshy/cloudemu/v2/services/scope"
 )
 
@@ -325,6 +326,11 @@ type ModifyInstanceInput struct {
 	MinimalTLSVersion             string
 	PublicNetworkAccess           string
 	RestrictOutboundNetworkAccess string
+	// Identity / PrimaryUserAssignedIdentityID update the managed identity of an
+	// Azure SQL logical server; nil / empty means "no change" and an identity of
+	// type None removes it. Other engines ignore them.
+	Identity                      *azureidentity.Identity
+	PrimaryUserAssignedIdentityID string
 	// The fields below are AWS RDS ModifyDBInstance attributes; empty / zero /
 	// nil means "no change". NewInstanceID renames the instance (and its ARN).
 	NewInstanceID         string
@@ -387,6 +393,10 @@ type ModifyInstanceInput struct {
 	AllowVersionUpgrade *bool
 	PubliclyAccessible  *bool
 	Encrypted           *bool
+	// KmsKeyID / ManualSnapshotRetentionPeriod are the Redshift ModifyCluster
+	// inputs of the same name; empty / nil means "no change". Redshift-only.
+	KmsKeyID                      string
+	ManualSnapshotRetentionPeriod *int
 	// MaintenanceTrackName / ElasticIP are the Redshift ModifyCluster
 	// MaintenanceTrackName / ElasticIp inputs; empty means "no change".
 	// Redshift-only.
@@ -576,6 +586,10 @@ type ClusterConfig struct {
 	AllowVersionUpgrade   *bool
 	MaintenanceTrackName  string
 	ElasticIP             string
+	// ManualSnapshotRetentionPeriod is the retention (days, or -1 for no limit)
+	// new manual snapshots of a Redshift cluster get; nil means the AWS default
+	// of -1. Redshift-only.
+	ManualSnapshotRetentionPeriod *int
 	// IAMRoles / DefaultIAMRoleARN are the Redshift CreateCluster IamRoles and
 	// DefaultIamRoleArn inputs; empty for RDS/Aurora/Azure/GCP.
 	IAMRoles          []string
@@ -593,6 +607,18 @@ type ClusterConfig struct {
 	MinimalTLSVersion             string
 	PublicNetworkAccess           string
 	RestrictOutboundNetworkAccess string
+	// Identity / PrimaryUserAssignedIdentityID are the managed identity of an
+	// Azure SQL logical server and the user-assigned identity it uses by default
+	// (properties.primaryUserAssignedIdentityId). Nil / empty for AWS/GCP.
+	Identity                      *azureidentity.Identity
+	PrimaryUserAssignedIdentityID string
+	// AzureADOnlyAuthentication allows Azure SQL logical-server creation without
+	// SQL administrator credentials. False for AWS/GCP and standard SQL servers.
+	AzureADOnlyAuthentication bool
+	// AzureADAdministrator is the Microsoft Entra administrator supplied on an
+	// Azure SQL logical-server create. Nil for AWS/GCP and servers relying only
+	// on SQL authentication.
+	AzureADAdministrator *AzureADAdministrator
 }
 
 // Cluster describes an Aurora-style database cluster.
@@ -660,6 +686,9 @@ type Cluster struct {
 	AllowVersionUpgrade   bool
 	MaintenanceTrackName  string
 	ElasticIP             string
+	// ManualSnapshotRetentionPeriod is the Redshift default retention for new
+	// manual snapshots, in days; -1 keeps them forever. Zero for RDS/Aurora/Azure/GCP.
+	ManualSnapshotRetentionPeriod int
 	// IAMRoles are the IAM role ARNs associated with a Redshift cluster
 	// (ClusterIamRoles on describe) and DefaultIAMRoleARN is the one of them
 	// marked as the cluster default. Empty for non-Redshift engines.
@@ -690,6 +719,28 @@ type Cluster struct {
 	MinimalTLSVersion             string
 	PublicNetworkAccess           string
 	RestrictOutboundNetworkAccess string
+	// Identity / PrimaryUserAssignedIdentityID echo the managed identity of an
+	// Azure SQL logical server on read, with the ids Azure assigns. Nil / empty
+	// for AWS/GCP and for a server without an identity.
+	Identity                      *azureidentity.Identity `json:",omitempty"`
+	PrimaryUserAssignedIdentityID string                  `json:",omitempty"`
+	// AzureADOnlyAuthentication echoes the Entra-only authentication mode of
+	// an Azure SQL logical server. False for AWS/GCP and standard SQL servers.
+	AzureADOnlyAuthentication bool
+	// AzureADAdministrator echoes the Microsoft Entra administrator configured
+	// on an Azure SQL logical server. Nil for AWS/GCP and standard SQL servers
+	// without an Entra administrator.
+	AzureADAdministrator *AzureADAdministrator `json:",omitempty"`
+}
+
+// AzureADAdministrator is the external Microsoft Entra administrator of an
+// Azure SQL logical server.
+type AzureADAdministrator struct {
+	AdministratorType string
+	PrincipalType     string
+	Login             string
+	SID               string
+	TenantID          string
 }
 
 // DBClusterRole is an IAM role associated with an Aurora DB cluster (AWS RDS
@@ -744,6 +795,10 @@ type Snapshot struct {
 	InstanceClass string
 	StorageType   string
 	Iops          int
+	// Encrypted / KmsKeyID are the source instance's (AWS RDS DBSnapshot). An
+	// instance restored from the snapshot takes them over.
+	Encrypted bool
+	KmsKeyID  string
 }
 
 // ClusterSnapshotConfig configures a cluster snapshot.
@@ -774,14 +829,14 @@ type ClusterSnapshot struct {
 	State         string
 	// NodeType / NumberOfNodes / Encrypted / TotalBackupSizeInMegaBytes echo the
 	// AWS Redshift snapshot attributes on read (copied from the source cluster);
-	// zero for RDS/Aurora/Azure/GCP cluster snapshots.
+	// zero for Azure/GCP cluster snapshots. RDS/Aurora ones set Encrypted only.
 	NodeType      string
 	NumberOfNodes int
 	Encrypted     bool
-	// KmsKeyID is the KMS key protecting an encrypted Redshift snapshot, copied
+	// KmsKeyID is the KMS key protecting an encrypted AWS snapshot, copied
 	// from the source cluster at snapshot time so a restore preserves the
 	// encryption key (AWS Redshift Snapshot KmsKeyId). Empty for unencrypted
-	// snapshots and for RDS/Aurora/Azure/GCP cluster snapshots.
+	// snapshots and for Azure/GCP cluster snapshots.
 	KmsKeyID                   string
 	TotalBackupSizeInMegaBytes float64
 	// MasterUsername / DatabaseName capture the source cluster's admin user and
@@ -799,6 +854,9 @@ type ClusterSnapshot struct {
 	// snapshot passes its retention period. Worked out on read, never stored,
 	// and nil when the snapshot is kept forever.
 	ManualSnapshotRemainingDays *int `json:"-"`
+	// SourceSettings are the Redshift cluster settings a restore inherits. Nil
+	// outside Redshift.
+	SourceSettings *RedshiftSnapshotSettings `json:",omitempty"`
 	// AllocatedStorage / EngineMode capture the source cluster's shape at
 	// snapshot time so RestoreDBClusterFromSnapshot can reproduce it instead of
 	// leaving the restored cluster with the Go zero value. Zero/empty on
@@ -846,6 +904,9 @@ type RestoreInstanceInput struct {
 
 // RestoreClusterInput configures restoring a cluster from a snapshot.
 type RestoreClusterInput struct {
+	// Redshift holds the RestoreFromClusterSnapshot overrides. Nil restores the
+	// cluster with the snapshot's own settings. Unused outside Redshift.
+	Redshift     *RedshiftRestoreOptions
 	NewClusterID string
 	SnapshotID   string
 	// KmsKeyID overrides the encryption key on the restored cluster. When empty,
@@ -853,6 +914,41 @@ type RestoreClusterInput struct {
 	// RestoreFromClusterSnapshot KmsKeyId). Zero for RDS/Aurora/Azure/GCP.
 	KmsKeyID string
 	Tags     map[string]string
+}
+
+// RedshiftSnapshotSettings are the source cluster settings a Redshift snapshot
+// carries so a restore can start from them.
+type RedshiftSnapshotSettings struct {
+	Port                             int
+	AutomatedSnapshotRetentionPeriod int
+	PreferredMaintenanceWindow       string
+	MaintenanceTrackName             string
+}
+
+// RedshiftRestoreOptions are the settings RestoreFromClusterSnapshot can
+// change on the new cluster. A zero or nil field keeps the default.
+type RedshiftRestoreOptions struct {
+	// SnapshotARN names the snapshot by its ARN, instead of the snapshot
+	// identifier. Exactly one of the two must be given.
+	SnapshotARN                      string
+	NodeType                         string
+	NumberOfNodes                    int
+	Port                             int
+	Encrypted                        bool
+	PubliclyAccessible               bool
+	AvailabilityZone                 string
+	SubnetGroupName                  string
+	ParameterGroupName               string
+	VPCSecurityGroups                []string
+	ClusterSecurityGroups            []string
+	IAMRoles                         []string
+	DefaultIAMRoleARN                string
+	ElasticIP                        string
+	AllowVersionUpgrade              *bool
+	MaintenanceTrackName             string
+	PreferredMaintenanceWindow       string
+	AutomatedSnapshotRetentionPeriod *int
+	ManualSnapshotRetentionPeriod    *int
 }
 
 // ClusterCredentialsInput is a Redshift GetClusterCredentials request.
@@ -948,11 +1044,13 @@ type DatabaseConfig struct {
 	// "location"); Tags are the ARM resource tags. Both round-trip on read.
 	Location string
 	Tags     map[string]string
-	// SKUName / SKUTier are the database compute SKU (e.g. "GP_Gen5_2" /
-	// "GeneralPurpose") and ZoneRedundant is the HA flag: cost inputs a
-	// discoverer reads from an Azure SQL database's sku / properties.
-	SKUName string
-	SKUTier string
+	// SKUName / SKUTier / SKUFamily are the database compute SKU (e.g.
+	// "GP_Gen5_2" / "GeneralPurpose" / "Gen5") and ZoneRedundant is the HA
+	// flag: cost inputs a discoverer reads from an Azure SQL database's
+	// sku / properties.
+	SKUName   string
+	SKUTier   string
+	SKUFamily string
 	// SKUCapacity is the vCore/DTU count on an Azure SQL database SKU
 	// (sku.capacity). Optional: zero means unset, so a request that omits it
 	// carries no capacity. Only the Azure SQL provider populates it.
@@ -979,6 +1077,9 @@ type DatabaseConfig struct {
 	MaxSizeBytes            int64
 	BackupStorageRedundancy string
 	ReadScale               string
+	// Identity is the managed identity of an Azure SQL database. Other providers
+	// leave it nil.
+	Identity *azureidentity.Identity
 }
 
 // Database is a logical database hosted by a managed server (Azure MySQL /
@@ -993,10 +1094,12 @@ type Database struct {
 	// "location"); Tags are the ARM resource tags. Both echoed on read.
 	Location string
 	Tags     map[string]string
-	// SKUName / SKUTier / ZoneRedundant are echoed on read for cost discovery
-	// (Azure SQL database sku.name + properties.currentSku / zoneRedundant).
-	SKUName string
-	SKUTier string
+	// SKUName / SKUTier / SKUFamily / ZoneRedundant are echoed on read for cost
+	// discovery (Azure SQL database sku.name/family + properties.currentSku /
+	// zoneRedundant).
+	SKUName   string
+	SKUTier   string
+	SKUFamily string
 	// SKUCapacity echoes the vCore/DTU count on read (sku.capacity /
 	// properties.currentSku.capacity); zero when unset. Azure SQL only.
 	SKUCapacity   int
@@ -1012,6 +1115,9 @@ type Database struct {
 	MaxSizeBytes            int64
 	BackupStorageRedundancy string
 	ReadScale               string
+	// Identity echoes the managed identity of an Azure SQL database on read; nil
+	// for a database without one.
+	Identity *azureidentity.Identity `json:",omitempty"`
 	// Status is the ARM status of an Azure SQL database (Creating, Scaling,
 	// Online). It is worked out on each read and never stored.
 	Status string `json:",omitempty"`
@@ -1195,6 +1301,9 @@ type ScopedDelete interface {
 type FinalSnapshot struct {
 	Skip bool
 	ID   string
+	// RetentionPeriod is how many days a Redshift manual snapshot is kept. Nil
+	// takes the cluster's default.
+	RetentionPeriod *int
 }
 
 // FinalSnapshotInstances is an OPTIONAL capability, discovered by type
@@ -1348,15 +1457,17 @@ func SourceDatabaseRef(id string) (server, database string, ok bool) {
 // ParseAzureSQLSKU derives the tier, hardware family and vCore/DTU capacity that
 // real Azure SQL reports for a database service-objective (SKU) name, so a create
 // that supplies only the name reads back the full sku object real Azure fills in.
-// The service-objective name is authoritative: Azure ignores a mismatched
-// tier/capacity in the request and returns the values the name implies.
+// Matching is case-insensitive. The service-objective name is authoritative:
+// Azure ignores a mismatched tier/capacity in the request and returns the values
+// the name implies.
 //
 //   - vCore names encode tier_[S_]family_capacity: "GP_Gen5_2" → GeneralPurpose,
 //     Gen5, 2; "GP_S_Gen5_2" (serverless) → GeneralPurpose, Gen5, 2;
-//     "BC_Gen5_4" → BusinessCritical, Gen5, 4; "HS_Gen5_2" → Hyperscale, Gen5, 2.
-//   - DTU names encode only the tier: "S0"/"S3" → Standard, "P1" → Premium,
-//     "Basic" → Basic (their fixed DTU capacity is not encoded in the name and is
-//     left to the caller).
+//     "BC_Gen5_4" → BusinessCritical, Gen5, 4; "HS_Gen5_2" → Hyperscale, Gen5, 2;
+//     "BC_M_8" → BusinessCritical, M, 8; "HS_8IM_24" → Hyperscale, 8IM, 24.
+//   - DTU names encode only the tier: the documented Standard and Premium
+//     service objectives map to their tier, and "Basic" → Basic (their fixed
+//     DTU capacity is not encoded in the name and is left to the caller).
 //
 // Returns zero values for an unrecognized name (e.g. an elastic-pool sku), so a
 // caller derives nothing and keeps whatever it already holds. Shared by the
@@ -1368,7 +1479,8 @@ func ParseAzureSQLSKU(name string) (tier, family string, capacity int) {
 		return "", "", 0
 	}
 
-	parts := strings.Split(name, "_")
+	normalized := strings.ToUpper(name)
+	parts := strings.Split(normalized, "_")
 
 	switch parts[0] {
 	case "GP":
@@ -1381,71 +1493,93 @@ func ParseAzureSQLSKU(name string) (tier, family string, capacity int) {
 
 	if tier != "" {
 		family, capacity = vCoreFamilyCapacity(parts)
-		return tier, family, capacity
+		return tier, canonicalAzureSQLFamily(family), capacity
 	}
 
-	return dtuTier(name), "", 0
+	return dtuTier(normalized), "", 0
 }
 
-// vCorePartsWithFamily is the minimum "_"-split segment count of a vCore sku name
-// that carries a hardware family: tier_family_capacity (e.g. GP_Gen5_2). Fewer
-// segments (e.g. an elastic-pool "GP_Gen5") carry no family.
-const vCorePartsWithFamily = 3
+const (
+	azureSQLFamilyGen4   = "Gen4"
+	azureSQLFamilyGen5   = "Gen5"
+	azureSQLFamilyFsv2   = "Fsv2"
+	azureSQLFamilyM      = "M"
+	azureSQLFamily8IM    = "8IM"
+	azureSQLFamilyDC     = "DC"
+	azureSQLFamilyPRMS   = "PRMS"
+	azureSQLFamilyMOPRMS = "MOPRMS"
+)
+
+// canonicalAzureSQLFamily maps an uppercased family segment back to the mixed
+// case Azure reports, while preserving already-canonical or unknown values.
+func canonicalAzureSQLFamily(family string) string {
+	switch family {
+	case "GEN4":
+		return azureSQLFamilyGen4
+	case "GEN5":
+		return azureSQLFamilyGen5
+	case "FSV2":
+		return azureSQLFamilyFsv2
+	case azureSQLFamilyM:
+		return azureSQLFamilyM
+	case azureSQLFamily8IM:
+		return azureSQLFamily8IM
+	case azureSQLFamilyDC:
+		return azureSQLFamilyDC
+	case azureSQLFamilyPRMS:
+		return azureSQLFamilyPRMS
+	case azureSQLFamilyMOPRMS:
+		return azureSQLFamilyMOPRMS
+	default:
+		return family
+	}
+}
+
+const vCorePartsWithFamily = 2
 
 // vCoreFamilyCapacity extracts the hardware family and vCore count from the parts
-// of a vCore sku name split on "_". The capacity is the trailing integer segment;
-// the family is the segment before it (Gen5, Fsv2, DC, …). A name with no numeric
-// tail (e.g. an elastic-pool "GP_Gen5") yields no family/capacity. parts always
-// has at least one element (strings.Split never returns empty), so the trailing
-// index is safe; a name that is only a prefix fails the Atoi and yields nothing.
+// of a vCore sku name split on "_". A trailing integer segment is the capacity;
+// the hardware family is the second segment, skipping the optional "S"
+// serverless marker (Gen5, Fsv2, DC, PRMS, …). Split names such as "HS_PRMS"
+// still identify their family while leaving capacity to the caller. parts always
+// has at least one element (strings.Split never returns empty), so the checks
+// below are bounds-safe.
 func vCoreFamilyCapacity(parts []string) (family string, capacity int) {
-	n := len(parts)
-
-	c, err := strconv.Atoi(parts[n-1])
-	if err != nil {
+	if len(parts) < vCorePartsWithFamily {
 		return "", 0
 	}
 
-	capacity = c
+	if c, err := strconv.Atoi(parts[len(parts)-1]); err == nil {
+		capacity = c
+	}
 
-	if n >= vCorePartsWithFamily {
-		family = parts[n-2]
+	family = parts[1]
+	if family == "S" && len(parts) >= 3 {
+		family = parts[2]
 	}
 
 	return family, capacity
 }
 
-// dtuTier maps a DTU service-objective name to its pricing tier. Basic, the
-// Standard series (S0-S12) and the Premium series (P1-P15) are the DTU purchasing
-// model; every other name is a non-DTU sku this helper does not classify.
+// dtuTier maps a documented DTU service-objective name to its pricing tier.
+// Every other name is a non-DTU sku this helper does not classify.
 func dtuTier(name string) string {
-	const basic = "Basic" // sku name and its pricing tier share the literal
+	const (
+		basic    = "Basic"
+		standard = "Standard"
+		premium  = "Premium"
+	)
 
-	switch {
-	case name == basic:
+	switch name {
+	case "BASIC":
 		return basic
-	case strings.HasPrefix(name, "S") && isAllDigits(name[1:]):
-		return "Standard"
-	case strings.HasPrefix(name, "P") && isAllDigits(name[1:]):
-		return "Premium"
+	case "STANDARD", "S0", "S1", "S2", "S3", "S4", "S6", "S7", "S9", "S12":
+		return standard
+	case "PREMIUM", "P1", "P2", "P4", "P6", "P11", "P15":
+		return premium
 	default:
 		return ""
 	}
-}
-
-// isAllDigits reports whether s is non-empty and every byte is an ASCII digit.
-func isAllDigits(s string) bool {
-	if s == "" {
-		return false
-	}
-
-	for i := 0; i < len(s); i++ {
-		if s[i] < '0' || s[i] > '9' {
-			return false
-		}
-	}
-
-	return true
 }
 
 // FailoverGroupConfig describes a failover group to create (Azure SQL).
@@ -2269,4 +2403,19 @@ type AlloyDB interface {
 	// Managed Kafka, by them.
 	OwnsCluster(id string) bool
 	HasClusters() bool
+
+	// SupportedDatabaseFlags lists the flags an instance can set.
+	SupportedDatabaseFlags(ctx context.Context) ([]AlloyDBDatabaseFlag, error)
+}
+
+// AlloyDBDatabaseFlag describes one database flag. AllowedValues belongs to a
+// STRING flag, Min and Max to an INTEGER one.
+type AlloyDBDatabaseFlag struct {
+	Name              string
+	ValueType         string
+	RequiresDBRestart bool
+	AllowedValues     []string
+	Min, Max          int64
+	// DBVersions are the database versions that have the flag.
+	DBVersions []string
 }

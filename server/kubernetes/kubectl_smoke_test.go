@@ -28,6 +28,7 @@
 package kubernetes_test
 
 import (
+	"fmt"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -58,6 +59,14 @@ func TestKubectlSmoke(t *testing.T) {
 	manifest := writeSmokeDeploymentManifest(t)
 	runKubectl(t, kubectlPath, kubeconfig, "apply", "-f", manifest)
 	runKubectl(t, kubectlPath, kubeconfig, "get", "deploy", "-n", "default")
+
+	all := kubectlOut(t, kubectlPath, kubeconfig, "get", "all", "-n", "default")
+	for _, want := range []string{"deployment.apps/smoke", "replicaset.apps/smoke-", "pod/smoke-"} {
+		if !strings.Contains(all, want) {
+			t.Errorf("get all has no %s:\n%s", want, all)
+		}
+	}
+
 	runKubectl(t, kubectlPath, kubeconfig, "explain", "deployment")
 }
 
@@ -252,4 +261,48 @@ func kubectlRaw(kubectlPath, kubeconfig string, args ...string) (string, error) 
 	out, err := exec.Command(kubectlPath, cmdArgs...).CombinedOutput()
 
 	return string(out), err
+}
+
+func TestKubectlControllerRevisionRollback(t *testing.T) {
+	tool := servetest.RequireTool(t, "kubectl")
+	api := k8s.NewAPIServer()
+	ts := httptest.NewServer(k8sserver.New(api))
+	t.Cleanup(ts.Close)
+	api.SetBaseURL(ts.URL)
+	uid, _ := api.RegisterCluster()
+	cfg := writeSmokeKubeconfig(t, ts.URL, uid)
+
+	for _, kind := range []string{"StatefulSet", "DaemonSet"} {
+		t.Run(kind, func(t *testing.T) {
+			name := strings.ToLower(kind)
+			resource := name + "/" + name
+			manifest := writeManifest(t, fmt.Sprintf(`apiVersion: apps/v1
+kind: %s
+metadata:
+  name: %s
+spec:
+  selector:
+    matchLabels:
+      app: %s
+  template:
+    metadata:
+      labels:
+        app: %s
+    spec:
+      containers:
+      - name: app
+        image: nginx
+`, kind, name, name, name))
+			runKubectl(t, tool, cfg, "create", "--validate=false", "-f", manifest)
+			runKubectl(t, tool, cfg, "set", "image", resource, "app=nginx:alpine")
+			history := kubectlOut(t, tool, cfg, "rollout", "history", resource)
+			if !strings.Contains(history, "\n1 ") || !strings.Contains(history, "\n2 ") {
+				t.Fatalf("expected both revisions in %q", history)
+			}
+			runKubectl(t, tool, cfg, "rollout", "undo", resource)
+			if got := kubectlOut(t, tool, cfg, "get", resource, "-o", "jsonpath={.spec.template.spec.containers[0].image}"); got != "nginx" {
+				t.Fatalf("image after undo: %q", got)
+			}
+		})
+	}
 }

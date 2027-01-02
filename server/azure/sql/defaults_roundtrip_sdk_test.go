@@ -47,6 +47,113 @@ func TestSDKAzureSQLServerDefaults(t *testing.T) {
 	}
 }
 
+func TestSDKAzureSQLServerEntraOnlyAuthentication(t *testing.T) {
+	cf := newFactory(t)
+	ctx := context.Background()
+	sc := cf.NewServersClient()
+
+	poller, err := sc.BeginCreateOrUpdate(ctx, "rg-1", "entra-only", armsql.Server{
+		Location: to.Ptr("eastus"),
+		Properties: &armsql.ServerProperties{
+			Administrators: &armsql.ServerExternalAdministrator{
+				AdministratorType:         to.Ptr(armsql.AdministratorTypeActiveDirectory),
+				AzureADOnlyAuthentication: to.Ptr(true),
+				Login:                     to.Ptr("entra-admin@contoso.com"),
+				PrincipalType:             to.Ptr(armsql.PrincipalTypeUser),
+				Sid:                       to.Ptr("00000000-0000-0000-0000-000000000001"),
+				TenantID:                  to.Ptr("00000000-0000-0000-0000-0000000000ff"),
+			},
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("server create: %v", err)
+	}
+	if _, err := poller.PollUntilDone(ctx, nil); err != nil {
+		t.Fatalf("server poll: %v", err)
+	}
+
+	got, err := sc.Get(ctx, "rg-1", "entra-only", nil)
+	if err != nil {
+		t.Fatalf("server get: %v", err)
+	}
+	if got.Properties == nil || got.Properties.Administrators == nil ||
+		got.Properties.Administrators.AzureADOnlyAuthentication == nil ||
+		!*got.Properties.Administrators.AzureADOnlyAuthentication {
+		t.Fatalf("administrators.azureADOnlyAuthentication = %v, want true", got.Properties)
+	}
+	if got.Properties.AdministratorLogin == nil || *got.Properties.AdministratorLogin == "" {
+		t.Fatalf("administratorLogin = %v, want generated login", ptr(got.Properties.AdministratorLogin))
+	}
+	login := *got.Properties.AdministratorLogin
+	admins := got.Properties.Administrators
+	if admins.Login == nil || *admins.Login != "entra-admin@contoso.com" {
+		t.Errorf("administrators.login = %v", ptr(admins.Login))
+	}
+	if admins.PrincipalType == nil || *admins.PrincipalType != armsql.PrincipalTypeUser {
+		t.Errorf("administrators.principalType = %v, want User", admins.PrincipalType)
+	}
+	if admins.Sid == nil || *admins.Sid != "00000000-0000-0000-0000-000000000001" {
+		t.Errorf("administrators.sid = %v", ptr(admins.Sid))
+	}
+	if admins.TenantID == nil || *admins.TenantID != "00000000-0000-0000-0000-0000000000ff" {
+		t.Errorf("administrators.tenantId = %v", ptr(admins.TenantID))
+	}
+
+	reread, err := sc.Get(ctx, "rg-1", "entra-only", nil)
+	if err != nil {
+		t.Fatalf("server reread: %v", err)
+	}
+	if reread.Properties.AdministratorLogin == nil ||
+		*reread.Properties.AdministratorLogin != login {
+		t.Errorf("administratorLogin changed across reads: first %q, second %v",
+			login, ptr(reread.Properties.AdministratorLogin))
+	}
+}
+
+func TestSDKAzureSQLServerAcceptsTerraformExternalAdministrator(t *testing.T) {
+	cf := newFactory(t)
+	ctx := context.Background()
+	sc := cf.NewServersClient()
+
+	poller, err := sc.BeginCreateOrUpdate(ctx, "rg-1", "terraform-sql", armsql.Server{
+		Location: to.Ptr("eastus"),
+		Properties: &armsql.ServerProperties{
+			AdministratorLogin:         to.Ptr("admin"),
+			AdministratorLoginPassword: to.Ptr("Sup3rs3cret!"),
+			Administrators: &armsql.ServerExternalAdministrator{
+				AdministratorType: to.Ptr(armsql.AdministratorTypeActiveDirectory),
+				Login:             to.Ptr("entra-admin@contoso.com"),
+				Sid:               to.Ptr("00000000-0000-0000-0000-000000000001"),
+			},
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("server create: %v", err)
+	}
+	if _, err := poller.PollUntilDone(ctx, nil); err != nil {
+		t.Fatalf("server poll: %v", err)
+	}
+
+	got, err := sc.Get(ctx, "rg-1", "terraform-sql", nil)
+	if err != nil {
+		t.Fatalf("server get: %v", err)
+	}
+	admins := got.Properties.Administrators
+	if admins == nil {
+		t.Fatal("administrators = nil")
+	}
+	if admins.AdministratorType == nil ||
+		*admins.AdministratorType != armsql.AdministratorTypeActiveDirectory {
+		t.Errorf("administrators.administratorType = %v", admins.AdministratorType)
+	}
+	if admins.Login == nil || *admins.Login != "entra-admin@contoso.com" {
+		t.Errorf("administrators.login = %v", ptr(admins.Login))
+	}
+	if admins.Sid == nil || *admins.Sid != "00000000-0000-0000-0000-000000000001" {
+		t.Errorf("administrators.sid = %v", ptr(admins.Sid))
+	}
+}
+
 // TestSDKAzureSQLServerNetworkPropsRoundTrip verifies explicit network props
 // survive create → get and that a PATCH updates only the fields it carries,
 // leaving the others intact (ARM partial update semantics).
@@ -211,6 +318,233 @@ func TestSDKAzureSQLDatabasePropsRoundTrip(t *testing.T) {
 	}
 	if got.Properties.ReadScale == nil || *got.Properties.ReadScale != armsql.DatabaseReadScaleEnabled {
 		t.Errorf("patch: readScale = %v, want preserved Enabled", got.Properties.ReadScale)
+	}
+}
+
+const testUserIdentity = "/subscriptions/sub-1/resourceGroups/rg-1/providers/Microsoft.ManagedIdentity/userAssignedIdentities/id1"
+
+// TestSDKAzureSQLServerIdentityRoundTrip verifies the managed identity of a
+// server survives create → get, a PATCH and a PUT without one keep it, and type
+// None removes it.
+func TestSDKAzureSQLServerIdentityRoundTrip(t *testing.T) {
+	cf := newFactory(t)
+	ctx := context.Background()
+	sc := cf.NewServersClient()
+
+	put := func(identity *armsql.ResourceIdentity, primary *string) {
+		t.Helper()
+
+		poller, err := sc.BeginCreateOrUpdate(ctx, "rg-1", "srv1", armsql.Server{
+			Location: to.Ptr("eastus"),
+			Identity: identity,
+			Properties: &armsql.ServerProperties{
+				AdministratorLogin:            to.Ptr("admin"),
+				AdministratorLoginPassword:    to.Ptr("Sup3rs3cret!"),
+				PrimaryUserAssignedIdentityID: primary,
+			},
+		}, nil)
+		if err != nil {
+			t.Fatalf("server put: %v", err)
+		}
+		if _, err := poller.PollUntilDone(ctx, nil); err != nil {
+			t.Fatalf("server put poll: %v", err)
+		}
+	}
+	patch := func(update armsql.ServerUpdate) {
+		t.Helper()
+
+		poller, err := sc.BeginUpdate(ctx, "rg-1", "srv1", update, nil)
+		if err != nil {
+			t.Fatalf("server patch: %v", err)
+		}
+		if _, err := poller.PollUntilDone(ctx, nil); err != nil {
+			t.Fatalf("server patch poll: %v", err)
+		}
+	}
+	get := func() armsql.Server {
+		t.Helper()
+
+		got, err := sc.Get(ctx, "rg-1", "srv1", nil)
+		if err != nil {
+			t.Fatalf("server get: %v", err)
+		}
+
+		return got.Server
+	}
+
+	put(&armsql.ResourceIdentity{Type: to.Ptr(armsql.IdentityTypeSystemAssigned)}, nil)
+
+	id := get().Identity
+	if id == nil || id.Type == nil || *id.Type != armsql.IdentityTypeSystemAssigned || id.PrincipalID == nil || id.TenantID == nil {
+		t.Fatalf("create: identity = %+v, want SystemAssigned with a principalId and a tenantId", id)
+	}
+
+	principal := *id.PrincipalID
+
+	patch(armsql.ServerUpdate{Tags: map[string]*string{"env": to.Ptr("test")}})
+	put(nil, nil)
+
+	if id = get().Identity; id == nil || ptr(id.PrincipalID) != principal {
+		t.Errorf("update without identity: identity = %+v, want principalId %s kept", id, principal)
+	}
+
+	patch(armsql.ServerUpdate{
+		Identity: &armsql.ResourceIdentity{
+			Type:                   to.Ptr(armsql.IdentityTypeUserAssigned),
+			UserAssignedIdentities: map[string]*armsql.UserIdentity{testUserIdentity: {}},
+		},
+		Properties: &armsql.ServerProperties{PrimaryUserAssignedIdentityID: to.Ptr(testUserIdentity)},
+	})
+
+	srv := get()
+	if srv.Identity == nil || srv.Identity.PrincipalID != nil || srv.Identity.UserAssignedIdentities[testUserIdentity] == nil ||
+		srv.Identity.UserAssignedIdentities[testUserIdentity].ClientID == nil {
+		t.Errorf("patch: identity = %+v, want only the user-assigned identity with its clientId", srv.Identity)
+	}
+	if got := ptr(srv.Properties.PrimaryUserAssignedIdentityID); got != testUserIdentity {
+		t.Errorf("patch: primaryUserAssignedIdentityId = %s, want %s", got, testUserIdentity)
+	}
+
+	patch(armsql.ServerUpdate{Identity: &armsql.ResourceIdentity{Type: to.Ptr(armsql.IdentityTypeNone)}})
+
+	if srv = get(); srv.Identity != nil || srv.Properties.PrimaryUserAssignedIdentityID != nil {
+		t.Errorf("patch to None: identity = %+v, primary = %s, want neither",
+			srv.Identity, ptr(srv.Properties.PrimaryUserAssignedIdentityID))
+	}
+}
+
+// TestSDKAzureSQLDatabaseIdentityRoundTrip verifies the user-assigned identities
+// of a database survive create → get, a PATCH of another field keeps them, and
+// type None removes them.
+func TestSDKAzureSQLDatabaseIdentityRoundTrip(t *testing.T) {
+	cf := newFactory(t)
+	mustCreateSQLServer(t, cf)
+	ctx := context.Background()
+	dbs := cf.NewDatabasesClient()
+
+	poller, err := dbs.BeginCreateOrUpdate(ctx, "rg-1", "srv1", "appdb", armsql.Database{
+		Location: to.Ptr("eastus"),
+		Identity: &armsql.DatabaseIdentity{
+			Type:                   to.Ptr(armsql.DatabaseIdentityTypeUserAssigned),
+			UserAssignedIdentities: map[string]*armsql.DatabaseUserIdentity{testUserIdentity: {}},
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("db create: %v", err)
+	}
+	if _, err := poller.PollUntilDone(ctx, nil); err != nil {
+		t.Fatalf("db poll: %v", err)
+	}
+
+	patch := func(update armsql.DatabaseUpdate) *armsql.DatabaseIdentity {
+		t.Helper()
+
+		poller, err := dbs.BeginUpdate(ctx, "rg-1", "srv1", "appdb", update, nil)
+		if err != nil {
+			t.Fatalf("db patch: %v", err)
+		}
+		if _, err := poller.PollUntilDone(ctx, nil); err != nil {
+			t.Fatalf("db patch poll: %v", err)
+		}
+
+		got, err := dbs.Get(ctx, "rg-1", "srv1", "appdb", nil)
+		if err != nil {
+			t.Fatalf("db get: %v", err)
+		}
+
+		return got.Identity
+	}
+
+	id := patch(armsql.DatabaseUpdate{Tags: map[string]*string{"env": to.Ptr("test")}})
+	if id == nil || id.Type == nil || *id.Type != armsql.DatabaseIdentityTypeUserAssigned ||
+		id.UserAssignedIdentities[testUserIdentity] == nil || id.UserAssignedIdentities[testUserIdentity].PrincipalID == nil {
+		t.Errorf("identity = %+v, want the user-assigned identity with its principalId", id)
+	}
+
+	id = patch(armsql.DatabaseUpdate{Identity: &armsql.DatabaseIdentity{Type: to.Ptr(armsql.DatabaseIdentityTypeNone)}})
+	if id != nil {
+		t.Errorf("patch to None: identity = %+v, want none", id)
+	}
+}
+
+// TestSDKAzureSQLIdentityRemovedWithNull removes one of two user-assigned
+// identities the way Microsoft's example for Databases, Update does: armsql
+// sends a nil value as null. A server may name only the one it removes.
+func TestSDKAzureSQLIdentityRemovedWithNull(t *testing.T) {
+	cf := newFactory(t)
+	ctx := context.Background()
+
+	const other = testUserIdentity + "-to-delete"
+
+	servers, dbs := cf.NewServersClient(), cf.NewDatabasesClient()
+
+	serverPoller, err := servers.BeginCreateOrUpdate(ctx, "rg-1", "srv1", armsql.Server{
+		Location: to.Ptr("eastus"),
+		Identity: &armsql.ResourceIdentity{
+			Type:                   to.Ptr(armsql.IdentityTypeUserAssigned),
+			UserAssignedIdentities: map[string]*armsql.UserIdentity{testUserIdentity: {}, other: {}},
+		},
+		Properties: &armsql.ServerProperties{
+			AdministratorLogin: to.Ptr("admin"), AdministratorLoginPassword: to.Ptr("Sup3rs3cret!"),
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("server create: %v", err)
+	}
+	if _, err = serverPoller.PollUntilDone(ctx, nil); err != nil {
+		t.Fatalf("server create poll: %v", err)
+	}
+
+	dbPoller, err := dbs.BeginCreateOrUpdate(ctx, "rg-1", "srv1", "appdb", armsql.Database{
+		Location: to.Ptr("eastus"),
+		Identity: &armsql.DatabaseIdentity{
+			Type:                   to.Ptr(armsql.DatabaseIdentityTypeUserAssigned),
+			UserAssignedIdentities: map[string]*armsql.DatabaseUserIdentity{testUserIdentity: {}, other: {}},
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("db create: %v", err)
+	}
+	if _, err = dbPoller.PollUntilDone(ctx, nil); err != nil {
+		t.Fatalf("db create poll: %v", err)
+	}
+
+	serverPatch, err := servers.BeginUpdate(ctx, "rg-1", "srv1", armsql.ServerUpdate{Identity: &armsql.ResourceIdentity{
+		Type:                   to.Ptr(armsql.IdentityTypeUserAssigned),
+		UserAssignedIdentities: map[string]*armsql.UserIdentity{other: nil},
+	}}, nil)
+	if err != nil {
+		t.Fatalf("server patch: %v", err)
+	}
+	if _, err = serverPatch.PollUntilDone(ctx, nil); err != nil {
+		t.Fatalf("server patch poll: %v", err)
+	}
+
+	dbPatch, err := dbs.BeginUpdate(ctx, "rg-1", "srv1", "appdb", armsql.DatabaseUpdate{Identity: &armsql.DatabaseIdentity{
+		Type:                   to.Ptr(armsql.DatabaseIdentityTypeUserAssigned),
+		UserAssignedIdentities: map[string]*armsql.DatabaseUserIdentity{testUserIdentity: {}, other: nil},
+	}}, nil)
+	if err != nil {
+		t.Fatalf("db patch: %v", err)
+	}
+	if _, err = dbPatch.PollUntilDone(ctx, nil); err != nil {
+		t.Fatalf("db patch poll: %v", err)
+	}
+
+	srv, err := servers.Get(ctx, "rg-1", "srv1", nil)
+	if err != nil {
+		t.Fatalf("server get: %v", err)
+	}
+	if got := srv.Identity.UserAssignedIdentities; len(got) != 1 || got[testUserIdentity] == nil || got[testUserIdentity].ClientID == nil {
+		t.Errorf("server identities = %v, want only %s with its clientId", got, testUserIdentity)
+	}
+
+	db, err := dbs.Get(ctx, "rg-1", "srv1", "appdb", nil)
+	if err != nil {
+		t.Fatalf("db get: %v", err)
+	}
+	if got := db.Identity.UserAssignedIdentities; len(got) != 1 || got[testUserIdentity] == nil || got[testUserIdentity].ClientID == nil {
+		t.Errorf("database identities = %v, want only %s with its clientId", got, testUserIdentity)
 	}
 }
 

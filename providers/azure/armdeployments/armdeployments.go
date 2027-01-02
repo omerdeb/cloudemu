@@ -18,9 +18,10 @@ import (
 )
 
 var (
-	_ driver.Deployments = (*Mock)(nil)
-	_ driver.History     = (*Mock)(nil)
-	_ driver.Rules       = (*Mock)(nil)
+	_ driver.Deployments    = (*Mock)(nil)
+	_ driver.History        = (*Mock)(nil)
+	_ driver.Rules          = (*Mock)(nil)
+	_ driver.TemplateHasher = (*Mock)(nil)
 )
 
 // Mock is the deployment store, keyed case-insensitively by (subscription,
@@ -46,7 +47,8 @@ func key(sub, rg, name string) string {
 	return strings.ToLower(sub) + "\x00" + strings.ToLower(rg) + "\x00" + strings.ToLower(name)
 }
 
-// CreateOrUpdateDeployment stores a deployment, reporting whether it replaced one.
+// CreateOrUpdateDeployment stores a deployment, reporting whether it replaced
+// one. ARM doesn't save the value of a secure output.
 //
 //cloudemu:operation arm
 func (m *Mock) CreateOrUpdateDeployment(_ context.Context, d *driver.Deployment) (existed bool, err error) {
@@ -55,7 +57,15 @@ func (m *Mock) CreateOrUpdateDeployment(_ context.Context, d *driver.Deployment)
 
 	k := key(d.Subscription, d.ResourceGroup, d.Name)
 	existed = m.store.Has(k)
-	m.store.Set(k, d.Clone())
+	stored := d.Clone()
+
+	for name, o := range stored.Outputs {
+		if o.Secure() {
+			stored.Outputs[name] = driver.Output{Type: o.Type}
+		}
+	}
+
+	m.store.Set(k, stored)
 
 	return existed, nil
 }

@@ -1,15 +1,19 @@
 package kubernetes
 
 import (
+	"fmt"
 	"maps"
 	"slices"
 
 	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/validation/field"
+
+	cerrors "github.com/stackshy/cloudemu/v2/errors"
 )
 
 // Job defaulting and selector generation (pkg/apis/batch/v1 defaults and
@@ -32,18 +36,63 @@ func prepareJob(obj *unstructured.Unstructured) error {
 	}
 
 	errs := validateJobSelector(obj)
-	if len(errs) == 0 {
+	errs = append(errs, validateJobRestartPolicy(obj, "spec")...)
+
+	return invalidFields(kindJob, apiGroupBatch, obj.GetName(), errs)
+}
+
+// validateCronJob checks the schedule and the Job template of a CronJob. It
+// answers 422 for an invalid one.
+func validateCronJob(obj *unstructured.Unstructured) error {
+	errs := validateSchedule(obj)
+	errs = append(errs, validateJobRestartPolicy(obj, "spec", "jobTemplate", "spec")...)
+
+	return invalidFields(obj.GetKind(), apiGroupBatch, obj.GetName(), errs)
+}
+
+// validateSchedule refuses a CronJob whose schedule is missing or that
+// parseSchedule can't read: it would never run.
+func validateSchedule(obj *unstructured.Unstructured) field.ErrorList {
+	path := field.NewPath("spec", "schedule")
+
+	schedule, _, _ := unstructured.NestedString(obj.Object, "spec", "schedule")
+	if schedule == "" {
+		return field.ErrorList{field.Required(path, "")}
+	}
+
+	if _, err := parseSchedule(schedule); err != nil {
+		return field.ErrorList{field.Invalid(path, schedule, cerrors.Message(err))}
+	}
+
+	return nil
+}
+
+// validateJobRestartPolicy applies the apiserver's rule for the Pods of the
+// JobSpec at jobSpec: they run to completion, so Always and no value are refused.
+func validateJobRestartPolicy(obj *unstructured.Unstructured, jobSpec ...string) field.ErrorList {
+	fields := append(slices.Clone(jobSpec), "template", "spec", "restartPolicy")
+	path := field.NewPath(fields[0], fields[1:]...)
+
+	value, _, _ := unstructured.NestedString(obj.Object, fields...)
+
+	switch policy := corev1.RestartPolicy(value); policy {
+	case corev1.RestartPolicyNever:
 		return nil
-	}
+	case corev1.RestartPolicyOnFailure:
+		failurePolicy, _, _ := unstructured.NestedFieldNoCopy(obj.Object, append(slices.Clone(jobSpec), "podFailurePolicy")...)
+		if failurePolicy == nil {
+			return nil
+		}
 
-	causes := make([]Cause, 0, len(errs))
-	for _, e := range errs {
-		causes = append(causes, Cause{
-			Type: metav1.CauseType(e.Type), Field: e.Field, Message: e.ErrorBody(),
-		})
+		return field.ErrorList{field.Invalid(path, policy,
+			fmt.Sprintf("only %q is supported when podFailurePolicy is specified", corev1.RestartPolicyNever))}
+	case corev1.RestartPolicyAlways, "":
+		return field.ErrorList{field.Required(path,
+			fmt.Sprintf("valid values: %q, %q", corev1.RestartPolicyOnFailure, corev1.RestartPolicyNever))}
+	default:
+		return field.ErrorList{field.NotSupported(path, policy,
+			[]corev1.RestartPolicy{corev1.RestartPolicyOnFailure, corev1.RestartPolicyNever})}
 	}
-
-	return invalid(kindJob, obj.GetName(), "Job.batch \""+obj.GetName()+"\" is invalid: "+errs.ToAggregate().Error(), causes)
 }
 
 // defaultJobSpec fills the JobSpec fields the apiserver defaults.

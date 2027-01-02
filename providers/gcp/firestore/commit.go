@@ -2,7 +2,6 @@ package firestore
 
 import (
 	"context"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -14,14 +13,6 @@ import (
 )
 
 var _ driver.FirestoreDocuments = (*Mock)(nil)
-
-// maxResourceIDBytes is the longest collection or document id.
-const maxResourceIDBytes = 1500
-
-var (
-	reservedID  = regexp.MustCompile(`^__.*__$`)
-	datastoreID = regexp.MustCompile(`^__id\d+__$`)
-)
 
 // batch is a set of writes being checked: each write sees the ones before it,
 // and none is stored until apply.
@@ -57,7 +48,7 @@ func (m *Mock) commit(commit *driver.FirestoreCommit) (res *driver.FirestoreComm
 		return nil, nil, err
 	}
 
-	err = m.endTransaction(commit, databaseKey(commit.Project, commit.Database))
+	err = m.endTransaction(commit, firestorevalue.DatabaseKey(commit.Project, commit.Database))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -122,6 +113,10 @@ func (m *Mock) batchedWrites(project, database string, writes []driver.Firestore
 // checkedWrites checks the database and the names of writes and returns them
 // with their documents. Caller must hold m.mu.
 func (m *Mock) checkedWrites(project, database string, writes []driver.FirestoreWrite) ([]driver.FirestoreWrite, error) {
+	if err := checkWriteArrays(writes); err != nil {
+		return nil, err
+	}
+
 	if err := m.checkDatabase(project, database); err != nil {
 		return nil, err
 	}
@@ -219,7 +214,7 @@ func (m *Mock) newBatch(project, database string, now time.Time) *batch {
 }
 
 func (b *batch) table(collection string) string {
-	return tableName(databaseKey(b.project, b.database), collection)
+	return firestorevalue.CollectionKey(b.project, b.database, collection)
 }
 
 // current is a document as the next write of the batch sees it.
@@ -252,9 +247,9 @@ func (b *batch) stage(w *driver.FirestoreWrite) (driver.FirestoreWriteResult, er
 
 	if w.Kind != driver.FirestoreDelete {
 		res.Item = updatedItem(existing, w)
-		res.TransformResults = applyTransforms(res.Item, existing, w.Transforms, b.now)
+		res.TransformResults = applyTransforms(res.Item, w.Transforms, b.now)
 
-		stampTimes(res.Item, existing, b.now)
+		firestorevalue.StampTimes(res.Item, existing, b.now)
 	}
 
 	if _, seen := b.staged[w.FirestoreDocument]; !seen {
@@ -311,12 +306,12 @@ func (c writeCounts) emit(ctx context.Context, m *Mock) {
 }
 
 // updatedItem is the document an update or transform writes, before its
-// transforms. Without a mask an update replaces the document; one that only
-// carries transforms keeps the stored fields, like a transform.
+// transforms. Without a mask an update replaces the document; a transform keeps
+// the stored fields.
 func updatedItem(existing map[string]any, w *driver.FirestoreWrite) map[string]any {
 	item := map[string]any{}
 
-	if w.Mask != nil || (len(w.Transforms) > 0 && len(w.Fields) == 0) {
+	if w.Mask != nil || w.Kind == driver.FirestoreTransformOnly {
 		for k, v := range existing {
 			item[k] = v
 		}
@@ -337,17 +332,6 @@ func updatedItem(existing map[string]any, w *driver.FirestoreWrite) map[string]a
 	item[firestorevalue.KeyID] = w.ID
 
 	return item
-}
-
-// stampTimes sets the commit times of a document about to be stored. An
-// existing document keeps its create time.
-func stampTimes(item, existing map[string]any, now time.Time) {
-	item[firestorevalue.KeyCreateTime] = now
-	if created, ok := existing[firestorevalue.KeyCreateTime].(time.Time); ok {
-		item[firestorevalue.KeyCreateTime] = created
-	}
-
-	item[firestorevalue.KeyUpdateTime] = now
 }
 
 // checkPrecondition compares a write's precondition with the document it
@@ -377,6 +361,14 @@ func checkPrecondition(pc *driver.FirestorePrecondition, existing map[string]any
 // checkFields rejects a transform write without transforms and an empty field
 // path.
 func checkFields(w *driver.FirestoreWrite) error {
+	if w.Kind == driver.FirestoreDelete {
+		return nil
+	}
+
+	if err := validateFields("", w.Fields); err != nil {
+		return err
+	}
+
 	if w.Kind == driver.FirestoreTransformOnly && len(w.Transforms) == 0 {
 		return cerrors.New(cerrors.InvalidArgument, "a transform must list at least one field transform")
 	}
@@ -387,27 +379,25 @@ func checkFields(w *driver.FirestoreWrite) error {
 		return cerrors.New(cerrors.InvalidArgument, "a field path must not be empty")
 	}
 
-	return nil
-}
-
-// validateDocument applies the id rules to every segment of a document's path.
-func validateDocument(doc driver.FirestoreDocument) error {
-	for _, id := range append(strings.Split(doc.Collection, "/"), doc.ID) {
-		switch {
-		case id == "." || id == "..":
-			return cerrors.Newf(cerrors.InvalidArgument, "Resource id %q is invalid.", id)
-		case len(id) > maxResourceIDBytes:
-			return cerrors.Newf(cerrors.InvalidArgument, "Resource id is longer than %d bytes.", maxResourceIDBytes)
-		case reservedID.MatchString(id) && !datastoreID.MatchString(id):
-			return cerrors.Newf(cerrors.InvalidArgument, "Resource id %q is invalid because it is reserved.", id)
+	for i := range w.Transforms {
+		if err := validateTransform(&w.Transforms[i]); err != nil {
+			return err
 		}
 	}
 
 	return nil
 }
 
-// tableName is the collection's key in the store, databaseKey plus its path.
-func tableName(database, collection string) string { return database + tableSep + collection }
+// validateDocument applies the id rules to every segment of a document's path.
+func validateDocument(doc driver.FirestoreDocument) error {
+	for _, id := range append(strings.Split(doc.Collection, "/"), doc.ID) {
+		if err := firestorevalue.ValidateID(id); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
 
 func documentName(project, database string, doc driver.FirestoreDocument) string {
 	return "projects/" + project + "/databases/" + database + "/documents/" + doc.Collection + "/" + doc.ID

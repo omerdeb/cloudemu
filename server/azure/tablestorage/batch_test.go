@@ -8,11 +8,18 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
+	"net/http/httptest"
 	"net/textproto"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/data/aztables"
+
+	"github.com/stackshy/cloudemu/v2"
+	azureserver "github.com/stackshy/cloudemu/v2/server/azure"
+	storagedriver "github.com/stackshy/cloudemu/v2/services/storage/driver"
+	driver "github.com/stackshy/cloudemu/v2/services/tablestorage/driver"
 )
 
 func marshalEntity(t *testing.T, pk, rk string, extra map[string]any) []byte {
@@ -110,11 +117,32 @@ func TestSubmitTransactionRollsBack(t *testing.T) {
 func buildRawBatch(t *testing.T, table string, entities [][]byte) (contentType string, body []byte) {
 	t.Helper()
 
+	requests := make([]string, 0, len(entities))
+
+	for _, ent := range entities {
+		var inner bytes.Buffer
+
+		fmt.Fprintf(&inner, "POST /%s HTTP/1.1\r\n", table)
+		inner.WriteString("Content-Type: application/json\r\n")
+		fmt.Fprintf(&inner, "Content-Length: %d\r\n\r\n", len(ent))
+		inner.Write(ent)
+
+		requests = append(requests, inner.String())
+	}
+
+	return buildRawBatchRequests(t, requests...)
+}
+
+// buildRawBatchRequests renders a raw multipart/mixed $batch body from complete
+// embedded HTTP requests.
+func buildRawBatchRequests(t *testing.T, requests ...string) (contentType string, body []byte) {
+	t.Helper()
+
 	var changeset bytes.Buffer
 
 	cw := multipart.NewWriter(&changeset)
 
-	for _, ent := range entities {
+	for _, req := range requests {
 		part, err := cw.CreatePart(textproto.MIMEHeader{
 			"Content-Type":              {"application/http"},
 			"Content-Transfer-Encoding": {"binary"},
@@ -123,14 +151,7 @@ func buildRawBatch(t *testing.T, table string, entities [][]byte) (contentType s
 			t.Fatalf("create change-set part: %v", err)
 		}
 
-		var inner bytes.Buffer
-
-		fmt.Fprintf(&inner, "POST /%s HTTP/1.1\r\n", table)
-		inner.WriteString("Content-Type: application/json\r\n")
-		fmt.Fprintf(&inner, "Content-Length: %d\r\n\r\n", len(ent))
-		inner.Write(ent)
-
-		if _, err := part.Write(inner.Bytes()); err != nil {
+		if _, err := part.Write([]byte(req)); err != nil {
 			t.Fatalf("write inner request: %v", err)
 		}
 	}
@@ -211,5 +232,140 @@ func TestBatchDuplicateEntityRejected(t *testing.T) {
 	got := postRawBatch(t, ts.URL, contentType, body)
 	if !strings.Contains(got, "InvalidDuplicateRow") {
 		t.Fatalf("duplicate-entity batch response = %q, want InvalidDuplicateRow", got)
+	}
+}
+
+func TestBatchDeleteWithoutIfMatchRejected(t *testing.T) {
+	ctx := context.Background()
+	client, ts := newTableClient(t, "delbatch")
+	addEntity(t, client, "p", "victim", nil)
+
+	contentType, body := buildRawBatchRequests(
+		t,
+		"DELETE /delbatch(PartitionKey='p',RowKey='victim') HTTP/1.1\r\nContent-Length: 0\r\n\r\n",
+	)
+
+	got := postRawBatch(t, ts.URL, contentType, body)
+	if !strings.Contains(got, "HTTP/1.1 400 Bad Request") || !strings.Contains(got, "InvalidInput") {
+		t.Fatalf("batch delete without If-Match = %q, want embedded 400 InvalidInput", got)
+	}
+
+	if _, err := client.GetEntity(ctx, "p", "victim", nil); err != nil {
+		t.Errorf("entity removed by rejected batch: %v", err)
+	}
+}
+
+// A change-set part without Content-Length, as in the Azure JSON batch
+// example, inserts its entity: the body runs to the next boundary.
+func TestBatchPartWithoutContentLength(t *testing.T) {
+	client, ts := newTableClient(t, "nums")
+
+	body := "--b1\r\nContent-Type: multipart/mixed; boundary=c1\r\n\r\n" +
+		"--c1\r\nContent-Type: application/http\r\nContent-Transfer-Encoding: binary\r\n\r\n" +
+		"POST https://acct1.table.core.windows.net/nums HTTP/1.1\r\n" +
+		"Content-Type: application/json\r\n\r\n" +
+		"{\"PartitionKey\":\"t\",\"RowKey\":\"1\"}\r\n--c1--\r\n--b1--\r\n"
+
+	req, err := http.NewRequest(http.MethodPost, ts.URL+"/$batch", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req.Header.Set("Content-Type", "multipart/mixed; boundary=b1")
+
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	out, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode >= 300 {
+		t.Fatalf("batch status = %d: %s", resp.StatusCode, out)
+	}
+
+	if _, err := client.GetEntity(context.Background(), "t", "1", nil); err != nil {
+		t.Errorf("entity after batch: %v (%s)", err, out)
+	}
+}
+
+func insertRequest(table, pk, rk string) string {
+	ent := fmt.Sprintf(`{"PartitionKey":%q,"RowKey":%q}`, pk, rk)
+
+	return fmt.Sprintf("POST /%s HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", table, len(ent), ent)
+}
+
+func deleteRequest(table, pk, rk string) string {
+	return fmt.Sprintf("DELETE /%s(PartitionKey='%s',RowKey='%s') HTTP/1.1\r\nIf-Match: *\r\nContent-Length: 0\r\n\r\n", table, pk, rk)
+}
+
+// TestBatchTables: a change set over two tables is refused and changes neither,
+// one on a single table runs whatever the letter case of its name.
+func TestBatchTables(t *testing.T) {
+	const account = "batchacct"
+
+	for _, prefix := range []string{"", account + "/"} {
+		nums, people := prefix+"nums", prefix+"people"
+
+		for _, tc := range []struct {
+			name     string
+			requests []string
+			refused  bool
+			wantNums []string
+		}{
+			{"insert into two tables", []string{insertRequest(nums, "p", "3"), insertRequest(people, "p", "4")}, true, []string{"1", "2"}},
+			{"delete from two tables", []string{deleteRequest(nums, "p", "1"), deleteRequest(people, "p", "2")}, true, []string{"1", "2"}},
+			{"one table", []string{insertRequest(nums, "p", "3"), deleteRequest(nums, "p", "1")}, false, []string{"2", "3"}},
+			{"one table in two letter cases", []string{insertRequest(nums, "p", "3"), insertRequest(prefix+"Nums", "p", "4")}, false,
+				[]string{"1", "2", "3", "4"}},
+		} {
+			t.Run(prefix+tc.name, func(t *testing.T) {
+				ctx := context.Background()
+				cloud := cloudemu.NewAzure()
+
+				if _, err := cloud.BlobStorage.CreateStorageAccount(ctx, storagedriver.StorageAccountRef{Name: account}); err != nil {
+					t.Fatalf("CreateStorageAccount: %v", err)
+				}
+
+				for _, table := range []string{nums, people} {
+					if err := cloud.TableStorage.CreateTable(ctx, table); err != nil {
+						t.Fatalf("CreateTable %s: %v", table, err)
+					}
+
+					for _, rk := range []string{"1", "2"} {
+						ent := driver.Entity{"PartitionKey": "p", "RowKey": rk}
+						if _, err := cloud.TableStorage.InsertEntity(ctx, table, "p", rk, ent); err != nil {
+							t.Fatalf("InsertEntity %s/%s: %v", table, rk, err)
+						}
+					}
+				}
+
+				ts := httptest.NewServer(azureserver.New(azureserver.Drivers{TableStorage: cloud.TableStorage, BlobStorage: cloud.BlobStorage}))
+				t.Cleanup(ts.Close)
+
+				contentType, body := buildRawBatchRequests(t, tc.requests...)
+
+				got := postRawBatch(t, strings.TrimSuffix(ts.URL+"/"+prefix, "/"), contentType, body)
+				if refused := strings.Contains(got, `"code":"InvalidInput"`); refused != tc.refused {
+					t.Errorf("batch response = %q, want refused = %v", got, tc.refused)
+				}
+
+				for table, want := range map[string][]string{nums: tc.wantNums, people: {"1", "2"}} {
+					res, err := cloud.TableStorage.QueryEntities(ctx, table, driver.QueryOptions{})
+					if err != nil {
+						t.Fatalf("QueryEntities %s: %v", table, err)
+					}
+
+					var rows []string
+					for _, e := range res.Entities {
+						rows = append(rows, fmt.Sprint(e["RowKey"]))
+					}
+
+					if !slices.Equal(rows, want) {
+						t.Errorf("rows of %s = %v, want %v", table, rows, want)
+					}
+				}
+			})
+		}
 	}
 }
