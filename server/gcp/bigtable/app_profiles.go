@@ -23,6 +23,11 @@ func (h *Handler) serveAppProfiles(w http.ResponseWriter, r *http.Request, rt *r
 		return
 	}
 
+	if rt.verb != "" {
+		unsupportedVerb(w, rt.verb)
+		return
+	}
+
 	switch r.Method {
 	case http.MethodGet:
 		h.getAppProfile(w, r, rt)
