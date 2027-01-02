@@ -109,7 +109,11 @@ func (i *Issuer) RequestToken(g driver.AzureTokenGrant) (driver.AzureAccessToken
 		"urn:ietf:params:oauth:grant-type:saml2-bearer":
 		return i.IssueToken(g), nil
 	default:
-		return driver.AzureAccessToken{}, cerrors.NewReason(cerrors.InvalidArgument, "unsupported_grant_type", "The provided grant_type is not supported.")
+		return driver.AzureAccessToken{}, cerrors.NewReason(
+			cerrors.InvalidArgument,
+			"unsupported_grant_type",
+			"The provided grant_type is not supported.",
+		)
 	}
 }
 

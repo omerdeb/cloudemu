@@ -78,6 +78,7 @@ func (h *TokenHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 		return
 	}
+
 	lifetime := int(issued.Lifetime.Seconds())
 
 	writeJSON(w, http.StatusOK, tokenResponse{
