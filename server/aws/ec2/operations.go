@@ -452,7 +452,7 @@ func (h *Handler) terminateInstances(w http.ResponseWriter, r *http.Request) {
 	}
 
 	changes := stateChangesFrom(ids, prev,
-		instanceState{Code: stateCodeShuttingDown, Name: "shutting-down"})
+		instanceState{Code: stateCodeShuttingDown, Name: computedriver.StateShuttingDown})
 	for i := range changes {
 		if changes[i].PreviousState.Name == computedriver.StateTerminated {
 			changes[i].CurrentState = changes[i].PreviousState

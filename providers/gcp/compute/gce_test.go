@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/stackshy/cloudemu/v2/config"
+	cerrors "github.com/stackshy/cloudemu/v2/errors"
 	gcpvpc "github.com/stackshy/cloudemu/v2/providers/gcp/vpc"
 	"github.com/stackshy/cloudemu/v2/services/compute/driver"
 	mondriver "github.com/stackshy/cloudemu/v2/services/monitoring/driver"
@@ -321,6 +322,12 @@ func TestTerminateInstances(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("already terminated", func(t *testing.T) {
+		err := m.TerminateInstances(ctx, []string{id})
+		require.Error(t, err)
+		assert.True(t, cerrors.IsFailedPrecondition(err), "want FailedPrecondition, got %v", err)
+	})
 }
 
 func TestModifyInstance(t *testing.T) {

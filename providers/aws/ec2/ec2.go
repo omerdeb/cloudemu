@@ -130,9 +130,10 @@ type lifecycleTransition struct {
 	// and EC2 emits no state-change event for it.
 	emitsStateEvents bool
 	// idempotentStates are states where the operation is a no-op rather than
-	// an error. Real AWS EC2 documents StartInstances on a running instance
-	// and StopInstances on a stopped instance as idempotent. They return
-	// 200 with currentState equal to previousState rather than
+	// an error. Real AWS EC2 documents StartInstances on a running instance,
+	// StopInstances on a stopped instance, and TerminateInstances on a
+	// shutting-down or terminated instance as idempotent. They return 200
+	// with currentState equal to previousState rather than
 	// IncorrectInstanceState.
 	idempotentStates []string
 }
@@ -1191,11 +1192,10 @@ func (m *Mock) terminate(ctx context.Context, instanceIDs []string) error {
 	}
 
 	// Tear down the real backing for any engine-backed instances. Every id is now
-	// Terminated (transitionInstances verified they exist), and a Terminated
-	// instance can't be terminated again, so this must be best-effort: continue
+	// Terminated (transitionInstances verified they exist); deprovisioning is
+	// best-effort and clears engineBacked so retries remain no-ops. Continue
 	// through the whole batch and aggregate errors, otherwise one instance's
-	// Deprovision failure would strand the rest with a live backing and no API
-	// path to clean it up. The cleared flag is stored back.
+	// Deprovision failure would strand the rest with a live backing.
 	engine := m.opts.ComputeEngine
 
 	var errs []error

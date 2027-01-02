@@ -244,6 +244,12 @@ func TestTerminateInstances(t *testing.T) {
 		assert.Equal(t, driver.StateTerminated, result[0].State)
 	})
 
+	t.Run("already terminated", func(t *testing.T) {
+		err := m.TerminateInstances(ctx, []string{id})
+		require.Error(t, err)
+		assert.True(t, cerrors.IsFailedPrecondition(err), "want FailedPrecondition, got %v", err)
+	})
+
 	t.Run("not found", func(t *testing.T) {
 		err := m.TerminateInstances(ctx, []string{"vm-missing"})
 		require.Error(t, err)
