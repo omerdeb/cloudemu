@@ -330,18 +330,57 @@ func (m *Mock) UpdateCache(_ context.Context, cfg driver.CacheConfig) (*driver.C
 	// GetCache snapshots cd.info without a lock, and a Get-then-Set would lose
 	// a concurrent child write. The items store pointer is preserved (data
 	// plane survives the update).
-	ok := m.caches.Update(cfg.Name, func(cd *cacheData) *cacheData {
-		updated := *cd
+	found, err := m.caches.Mutate(cfg.Name, func(cdp **cacheData) error {
+		updated := **cdp
+		if err := checkTierChange(updated.info.NodeType, requestedNodeType(&cfg)); err != nil {
+			return err
+		}
+
 		m.applyCacheConfig(&updated.info, &cfg)
 		result = m.withDefaults(updated.info)
 
-		return &updated
+		*cdp = &updated
+
+		return nil
 	})
-	if !ok {
+	if !found {
 		return nil, errors.Newf(errors.NotFound, "cache %q not found", cfg.Name)
 	}
 
+	if err != nil {
+		return nil, err
+	}
+
 	return &result, nil
+}
+
+// checkTierChange only compares Azure SKUs; portable node types may have other names.
+func checkTierChange(current, requested string) error {
+	const (
+		unknownTier = iota
+		basicTier
+		standardTier
+		premiumTier
+	)
+
+	rank := func(nodeType string) int {
+		tier, _, _ := strings.Cut(nodeType, "_")
+		switch strings.ToLower(tier) {
+		case "basic":
+			return basicTier
+		case "standard":
+			return standardTier
+		case "premium":
+			return premiumTier
+		default:
+			return unknownTier
+		}
+	}
+	if target := rank(requested); target > unknownTier && target < rank(current) {
+		return errors.NewReason(errors.InvalidArgument, "InvalidParameterValue", "cannot scale a cache to a lower pricing tier")
+	}
+
+	return nil
 }
 
 // cloneCacheInfo copies the mutable fields of info, so a caller that edits what
