@@ -123,3 +123,59 @@ func TestRunInstancesClientTokenParameterMismatch(t *testing.T) {
 		t.Fatalf("account holds %d instances, want 1", total)
 	}
 }
+
+func TestRunInstancesClientTokenLaunchTemplateLatestRetry(t *testing.T) {
+	ctx := context.Background()
+	c := newEC2Client(t)
+
+	tmpl, err := c.CreateLaunchTemplate(ctx, &ec2.CreateLaunchTemplateInput{
+		LaunchTemplateName: aws.String("lt-idempotent"),
+		LaunchTemplateData: &ec2types.RequestLaunchTemplateData{
+			ImageId:      aws.String("ami-123"),
+			InstanceType: ec2types.InstanceTypeT2Micro,
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateLaunchTemplate: %v", err)
+	}
+
+	first, err := c.RunInstances(ctx, &ec2.RunInstancesInput{
+		LaunchTemplate: &ec2types.LaunchTemplateSpecification{
+			LaunchTemplateId: tmpl.LaunchTemplate.LaunchTemplateId,
+			Version:          aws.String("$Latest"),
+		},
+		MinCount:    aws.Int32(1),
+		MaxCount:    aws.Int32(1),
+		ClientToken: aws.String("lt-token-1"),
+	})
+	if err != nil {
+		t.Fatalf("RunInstances (v1): %v", err)
+	}
+
+	if _, err := c.CreateLaunchTemplateVersion(ctx, &ec2.CreateLaunchTemplateVersionInput{
+		LaunchTemplateId: tmpl.LaunchTemplate.LaunchTemplateId,
+		LaunchTemplateData: &ec2types.RequestLaunchTemplateData{
+			ImageId:      aws.String("ami-123"),
+			InstanceType: ec2types.InstanceTypeT3Small,
+		},
+	}); err != nil {
+		t.Fatalf("CreateLaunchTemplateVersion: %v", err)
+	}
+
+	retry, err := c.RunInstances(ctx, &ec2.RunInstancesInput{
+		LaunchTemplate: &ec2types.LaunchTemplateSpecification{
+			LaunchTemplateId: tmpl.LaunchTemplate.LaunchTemplateId,
+			Version:          aws.String("$Latest"),
+		},
+		MinCount:    aws.Int32(1),
+		MaxCount:    aws.Int32(1),
+		ClientToken: aws.String("lt-token-1"),
+	})
+	if err != nil {
+		t.Fatalf("RunInstances (retry after v2): %v", err)
+	}
+
+	if got, want := aws.ToString(retry.Instances[0].InstanceId), aws.ToString(first.Instances[0].InstanceId); got != want {
+		t.Fatalf("retry instance id = %q, want %q", got, want)
+	}
+}
