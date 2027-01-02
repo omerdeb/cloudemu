@@ -9,7 +9,10 @@ import (
 
 	"github.com/stackshy/cloudemu/v2/config"
 	cerrors "github.com/stackshy/cloudemu/v2/errors"
+	"github.com/stackshy/cloudemu/v2/internal/snapshot"
+	"github.com/stackshy/cloudemu/v2/internal/snapshot/snapshottest"
 	"github.com/stackshy/cloudemu/v2/providers/azure/monitor"
+	"github.com/stackshy/cloudemu/v2/services/azureidentity"
 	rdsdriver "github.com/stackshy/cloudemu/v2/services/relationaldb/driver"
 )
 
@@ -23,14 +26,25 @@ func newTestMock() *Mock {
 	return New(opts)
 }
 
+func validServerConfig(id string) rdsdriver.ClusterConfig {
+	return rdsdriver.ClusterConfig{
+		ID:                 id,
+		Location:           "eastus",
+		MasterUsername:     "admin",
+		MasterUserPassword: "Sup3rs3cret!",
+	}
+}
+
 func TestServerLifecycle(t *testing.T) {
 	m := newTestMock()
 	ctx := context.Background()
 
 	cluster, err := m.CreateCluster(ctx, rdsdriver.ClusterConfig{
-		ID:             "srv1",
-		MasterUsername: "admin",
-		EngineVersion:  "12.0",
+		ID:                 "srv1",
+		Location:           "eastus",
+		MasterUsername:     "admin",
+		MasterUserPassword: "Sup3rs3cret!",
+		EngineVersion:      "12.0",
 	})
 	requireNoError(t, err)
 
@@ -81,7 +95,7 @@ func TestDatabaseLifecycle(t *testing.T) {
 	m := newTestMock()
 	ctx := context.Background()
 
-	_, err := m.CreateCluster(ctx, rdsdriver.ClusterConfig{ID: "srv1"})
+	_, err := m.CreateCluster(ctx, validServerConfig("srv1"))
 	requireNoError(t, err)
 
 	inst, err := m.CreateInstance(ctx, rdsdriver.InstanceConfig{
@@ -119,9 +133,9 @@ func TestAmbiguousDatabaseName(t *testing.T) {
 	m := newTestMock()
 	ctx := context.Background()
 
-	_, err := m.CreateCluster(ctx, rdsdriver.ClusterConfig{ID: "srv-a"})
+	_, err := m.CreateCluster(ctx, validServerConfig("srv-a"))
 	requireNoError(t, err)
-	_, err = m.CreateCluster(ctx, rdsdriver.ClusterConfig{ID: "srv-b"})
+	_, err = m.CreateCluster(ctx, validServerConfig("srv-b"))
 	requireNoError(t, err)
 
 	_, err = m.CreateInstance(ctx, rdsdriver.InstanceConfig{ID: "main", ClusterID: "srv-a"})
@@ -144,7 +158,7 @@ func TestCascadeDeleteServer(t *testing.T) {
 	m := newTestMock()
 	ctx := context.Background()
 
-	_, err := m.CreateCluster(ctx, rdsdriver.ClusterConfig{ID: "srv1"})
+	_, err := m.CreateCluster(ctx, validServerConfig("srv1"))
 	requireNoError(t, err)
 
 	_, err = m.CreateInstance(ctx, rdsdriver.InstanceConfig{ID: "db1", ClusterID: "srv1"})
@@ -161,7 +175,7 @@ func TestSnapshotAndRestore(t *testing.T) {
 	m := newTestMock()
 	ctx := context.Background()
 
-	_, err := m.CreateCluster(ctx, rdsdriver.ClusterConfig{ID: "srv1"})
+	_, err := m.CreateCluster(ctx, validServerConfig("srv1"))
 	requireNoError(t, err)
 
 	_, err = m.CreateInstance(ctx, rdsdriver.InstanceConfig{
@@ -279,7 +293,7 @@ func TestFailoverGroupWithoutPartnerRejected(t *testing.T) {
 	m := newTestMock()
 	ctx := context.Background()
 
-	if _, err := m.CreateCluster(ctx, rdsdriver.ClusterConfig{ID: "srv"}); err != nil {
+	if _, err := m.CreateCluster(ctx, validServerConfig("srv")); err != nil {
 		t.Fatalf("CreateCluster: %v", err)
 	}
 
@@ -298,7 +312,7 @@ func TestCreateFirewallRuleRejectsReversedRange(t *testing.T) {
 	m := newTestMock()
 	ctx := context.Background()
 
-	if _, err := m.CreateCluster(ctx, rdsdriver.ClusterConfig{ID: "srv"}); err != nil {
+	if _, err := m.CreateCluster(ctx, validServerConfig("srv")); err != nil {
 		t.Fatalf("CreateCluster: %v", err)
 	}
 
@@ -320,7 +334,7 @@ func TestFailoverGroupRoleFlipAndCascade(t *testing.T) {
 	m := newTestMock()
 	ctx := context.Background()
 
-	if _, err := m.CreateCluster(ctx, rdsdriver.ClusterConfig{ID: "srv"}); err != nil {
+	if _, err := m.CreateCluster(ctx, validServerConfig("srv")); err != nil {
 		t.Fatalf("CreateCluster: %v", err)
 	}
 
@@ -375,7 +389,7 @@ func TestElasticPoolEmitsMetrics(t *testing.T) {
 
 	ctx := context.Background()
 
-	if _, err := m.CreateCluster(ctx, rdsdriver.ClusterConfig{ID: "srv"}); err != nil {
+	if _, err := m.CreateCluster(ctx, validServerConfig("srv")); err != nil {
 		t.Fatalf("CreateCluster: %v", err)
 	}
 
@@ -443,7 +457,7 @@ func TestElasticPoolMembershipBlocksDelete(t *testing.T) {
 	m := newTestMock()
 	ctx := context.Background()
 
-	if _, err := m.CreateCluster(ctx, rdsdriver.ClusterConfig{ID: "srv"}); err != nil {
+	if _, err := m.CreateCluster(ctx, validServerConfig("srv")); err != nil {
 		t.Fatalf("CreateCluster: %v", err)
 	}
 
@@ -486,7 +500,7 @@ func TestConcurrentSubResourceAccess(t *testing.T) {
 	m := newTestMock()
 	ctx := context.Background()
 
-	if _, err := m.CreateCluster(ctx, rdsdriver.ClusterConfig{ID: "srv"}); err != nil {
+	if _, err := m.CreateCluster(ctx, validServerConfig("srv")); err != nil {
 		t.Fatalf("CreateCluster: %v", err)
 	}
 
@@ -563,7 +577,7 @@ func TestSubResourceCRUDCoverage(t *testing.T) {
 	m := newTestMock()
 	ctx := context.Background()
 
-	if _, err := m.CreateCluster(ctx, rdsdriver.ClusterConfig{ID: "srv"}); err != nil {
+	if _, err := m.CreateCluster(ctx, validServerConfig("srv")); err != nil {
 		t.Fatalf("CreateCluster: %v", err)
 	}
 
@@ -660,7 +674,7 @@ func TestModifyInstanceMergesFields(t *testing.T) {
 	m := newTestMock()
 	ctx := context.Background()
 
-	if _, err := m.CreateCluster(ctx, rdsdriver.ClusterConfig{ID: "srv"}); err != nil {
+	if _, err := m.CreateCluster(ctx, validServerConfig("srv")); err != nil {
 		t.Fatalf("CreateCluster: %v", err)
 	}
 
@@ -734,7 +748,7 @@ func TestSnapshotsAndFirewallCoverage(t *testing.T) {
 	m := newTestMock()
 	ctx := context.Background()
 
-	if _, err := m.CreateCluster(ctx, rdsdriver.ClusterConfig{ID: "srv"}); err != nil {
+	if _, err := m.CreateCluster(ctx, validServerConfig("srv")); err != nil {
 		t.Fatalf("CreateCluster: %v", err)
 	}
 
@@ -792,7 +806,7 @@ func TestDatabaseAndManagedInstanceEmitMetrics(t *testing.T) {
 
 	ctx := context.Background()
 
-	if _, err := m.CreateCluster(ctx, rdsdriver.ClusterConfig{ID: "srv"}); err != nil {
+	if _, err := m.CreateCluster(ctx, validServerConfig("srv")); err != nil {
 		t.Fatalf("CreateCluster: %v", err)
 	}
 
@@ -817,7 +831,10 @@ func TestDescribeResultsDoNotAliasStore(t *testing.T) {
 	m := newTestMock()
 	ctx := context.Background()
 
-	if _, err := m.CreateCluster(ctx, rdsdriver.ClusterConfig{ID: "srv", Tags: map[string]string{"env": "prod"}}); err != nil {
+	serverCfg := validServerConfig("srv")
+	serverCfg.Tags = map[string]string{"env": "prod"}
+
+	if _, err := m.CreateCluster(ctx, serverCfg); err != nil {
 		t.Fatalf("CreateCluster: %v", err)
 	}
 
@@ -854,11 +871,187 @@ func TestDescribeResultsDoNotAliasStore(t *testing.T) {
 	}
 }
 
+// TestIdentityIsStored covers the managed identity of a server and a database:
+// a result never aliases the store, a snapshot keeps it, and a server drops its
+// primary identity together with its last user-assigned one.
+func TestIdentityIsStored(t *testing.T) {
+	m := newTestMock()
+	ctx := context.Background()
+
+	const uai = "/subscriptions/s/resourceGroups/rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/id1"
+
+	both := func() *azureidentity.Identity {
+		return &azureidentity.Identity{
+			Type:         "SystemAssigned,UserAssigned",
+			UserAssigned: map[string]*azureidentity.UserAssigned{uai: {}},
+		}
+	}
+
+	serverCfg := validServerConfig("srv")
+	serverCfg.Identity = both()
+	serverCfg.PrimaryUserAssignedIdentityID = uai
+
+	_, err := m.CreateCluster(ctx, serverCfg)
+	requireNoError(t, err)
+
+	databaseIdentity := func() *azureidentity.Identity {
+		return &azureidentity.Identity{
+			Type:         "UserAssigned",
+			UserAssigned: map[string]*azureidentity.UserAssigned{uai: {}},
+		}
+	}
+
+	_, err = m.CreateDatabase(ctx, rdsdriver.DatabaseConfig{Server: "srv", Name: "db", Identity: databaseIdentity()})
+	requireNoError(t, err)
+
+	read := func(m *Mock) (rdsdriver.Cluster, *rdsdriver.Database) {
+		t.Helper()
+
+		clusters, err := m.DescribeClusters(ctx, []string{"srv"})
+		requireNoError(t, err)
+
+		db, err := m.GetDatabase(ctx, "srv", "db")
+		requireNoError(t, err)
+
+		return clusters[0], db
+	}
+
+	cluster, db := read(m)
+	cluster.Identity.UserAssigned[uai].ClientID = ""
+	delete(db.Identity.UserAssigned, uai)
+
+	data, err := snapshottest.Take(ctx, m, snapshot.Options{})
+	requireNoError(t, err)
+
+	restored := newTestMock()
+	requireNoError(t, restored.Restore(ctx, data))
+
+	for name, mock := range map[string]*Mock{"original": m, "restored": restored} {
+		cluster, db = read(mock)
+
+		if cluster.Identity.PrincipalID == "" || cluster.Identity.UserAssigned[uai] == nil ||
+			cluster.Identity.UserAssigned[uai].ClientID == "" {
+			t.Errorf("%s: server identity = %+v, want all ids", name, cluster.Identity)
+		}
+
+		if db.Identity.UserAssigned[uai] == nil || db.Identity.UserAssigned[uai].ClientID == "" {
+			t.Errorf("%s: database identity = %+v, want all ids", name, db.Identity)
+		}
+
+		assertEqual(t, uai, cluster.PrimaryUserAssignedIdentityID)
+	}
+
+	modified, err := m.ModifyCluster(ctx, "srv", rdsdriver.ModifyInstanceInput{
+		Identity: &azureidentity.Identity{Type: "SystemAssigned"},
+	})
+	requireNoError(t, err)
+	assertEqual(t, cluster.Identity.PrincipalID, modified.Identity.PrincipalID)
+	assertEqual(t, 0, len(modified.Identity.UserAssigned))
+	assertEqual(t, "", modified.PrimaryUserAssignedIdentityID)
+}
+
+// TestIdentityRemovedWithNull covers a request that removes a user-assigned
+// identity of a server and a database: a nil value is the JSON null.
+func TestIdentityRemovedWithNull(t *testing.T) {
+	const prefix = "/subscriptions/s/resourceGroups/rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/"
+
+	attached, removed := &azureidentity.UserAssigned{}, (*azureidentity.UserAssigned)(nil)
+
+	tests := []struct {
+		name       string
+		serverKind string
+		serverWant []string
+		dbKind     string
+		dbWant     []string
+		request    map[string]*azureidentity.UserAssigned
+	}{
+		{
+			"one kept, one removed", "UserAssigned", []string{"u1"}, "UserAssigned", []string{"u1"},
+			map[string]*azureidentity.UserAssigned{"u1": attached, "u2": removed},
+		},
+		{
+			"only the removed one named", "UserAssigned", []string{"u2"}, "UserAssigned", []string{"u2"},
+			map[string]*azureidentity.UserAssigned{"u1": removed},
+		},
+		{
+			"named in another case", "UserAssigned", []string{"u2"}, "UserAssigned", []string{"u2"},
+			map[string]*azureidentity.UserAssigned{"U1": removed},
+		},
+		{
+			"one removed, one added", "SystemAssigned,UserAssigned", []string{"u2", "u3"},
+			"UserAssigned", []string{"u2", "u3"},
+			map[string]*azureidentity.UserAssigned{"u1": removed, "u3": attached},
+		},
+		{
+			"no null replaces the list", "UserAssigned", []string{"u3"}, "UserAssigned", []string{"u3"},
+			map[string]*azureidentity.UserAssigned{"u3": attached},
+		},
+		{
+			"server type without user-assigned", "SystemAssigned", nil, "UserAssigned", []string{"u2"},
+			map[string]*azureidentity.UserAssigned{"u1": removed},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m := newTestMock()
+			ctx := context.Background()
+
+			identity := func(kind string, ids map[string]*azureidentity.UserAssigned) *azureidentity.Identity {
+				out := &azureidentity.Identity{Type: kind, UserAssigned: map[string]*azureidentity.UserAssigned{}}
+				for id, value := range ids {
+					out.UserAssigned[prefix+id] = value
+				}
+
+				return out
+			}
+			two := map[string]*azureidentity.UserAssigned{"u1": attached, "u2": attached}
+
+			serverCfg := validServerConfig("srv")
+			serverCfg.Identity = identity("UserAssigned", two)
+
+			_, err := m.CreateCluster(ctx, serverCfg)
+			requireNoError(t, err)
+
+			_, err = m.CreateDatabase(ctx, rdsdriver.DatabaseConfig{Server: "srv", Name: "db", Identity: identity("UserAssigned", two)})
+			requireNoError(t, err)
+
+			cluster, err := m.ModifyCluster(ctx, "srv", rdsdriver.ModifyInstanceInput{
+				Identity: identity(tt.serverKind, tt.request),
+			})
+			requireNoError(t, err)
+
+			db, err := m.UpdateDatabase(ctx, rdsdriver.DatabaseConfig{
+				Server: "srv", Name: "db", Identity: identity(tt.dbKind, tt.request),
+			})
+			requireNoError(t, err)
+
+			for name, got := range map[string]*azureidentity.Identity{
+				"server": cluster.Identity, "database": db.Identity,
+			} {
+				kind, want := tt.serverKind, tt.serverWant
+				if name == "database" {
+					kind, want = tt.dbKind, tt.dbWant
+				}
+
+				assertEqual(t, kind, got.Type)
+				assertEqual(t, len(want), len(got.UserAssigned))
+
+				for _, id := range want {
+					if value := got.UserAssigned[prefix+id]; value == nil || value.PrincipalID == "" || value.ClientID == "" {
+						t.Errorf("%s: %s = %+v, want it attached with its ids", name, id, value)
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestCreateDatabaseCopy(t *testing.T) {
 	m := newTestMock()
 	ctx := context.Background()
 
-	if _, err := m.CreateCluster(ctx, rdsdriver.ClusterConfig{ID: "srv"}); err != nil {
+	if _, err := m.CreateCluster(ctx, validServerConfig("srv")); err != nil {
 		t.Fatalf("CreateCluster: %v", err)
 	}
 
@@ -911,7 +1104,7 @@ func TestCreateDatabaseValidatesElasticPool(t *testing.T) {
 	m := newTestMock()
 	ctx := context.Background()
 
-	if _, err := m.CreateCluster(ctx, rdsdriver.ClusterConfig{ID: "srv"}); err != nil {
+	if _, err := m.CreateCluster(ctx, validServerConfig("srv")); err != nil {
 		t.Fatalf("CreateCluster: %v", err)
 	}
 
@@ -954,7 +1147,7 @@ func TestGetVulnerabilityAssessment(t *testing.T) {
 		t.Errorf("missing server: err = %v, want NotFound", err)
 	}
 
-	srv, err := m.CreateCluster(t.Context(), rdsdriver.ClusterConfig{ID: "srv"})
+	srv, err := m.CreateCluster(t.Context(), validServerConfig("srv"))
 	if err != nil || srv.EngineVersion != "12.0" {
 		t.Fatalf("server = %+v, %v; want version 12.0", srv, err)
 	}

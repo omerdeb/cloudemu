@@ -28,6 +28,22 @@ func filterAction(action string) string {
 	return action
 }
 
+const (
+	minFilterRank = 1
+	maxFilterRank = 100
+)
+
+// validFilterAction reports whether a is one of GuardDuty's modeled FilterAction
+// enum values.
+func validFilterAction(a string) bool {
+	return a == driver.FilterActionNoop || a == driver.FilterActionArchive
+}
+
+// validFilterRank reports whether rank is within GuardDuty's modeled 1..100 range.
+func validFilterRank(rank int32) bool {
+	return rank >= minFilterRank && rank <= maxFilterRank
+}
+
 // CreateFilter creates a saved-finding filter under a detector, keyed by its
 // (unique) name. CreateFilter models only BadRequestException, so a duplicate
 // name is rejected with that (not ConflictException). The detector's lock is
@@ -45,6 +61,20 @@ func (m *Mock) CreateFilter(_ context.Context, in driver.CreateFilterInput) (nam
 		return "", badRequest("findingCriteria is required")
 	}
 
+	action := filterAction(in.Action)
+	if !validFilterAction(action) {
+		return "", badRequest("action %q is invalid", action)
+	}
+
+	rank := int32(minFilterRank)
+	if in.Rank != nil {
+		rank = *in.Rank
+	}
+
+	if !validFilterRank(rank) {
+		return "", badRequest("rank %d is invalid: must be between %d and %d", rank, minFilterRank, maxFilterRank)
+	}
+
 	dd, err := m.getDetector(in.DetectorID)
 	if err != nil {
 		return "", err
@@ -59,9 +89,9 @@ func (m *Mock) CreateFilter(_ context.Context, in driver.CreateFilterInput) (nam
 
 		dd.filters[in.Name] = driver.Filter{
 			Name:            in.Name,
-			Action:          filterAction(in.Action),
+			Action:          action,
 			Description:     in.Description,
-			Rank:            in.Rank,
+			Rank:            rank,
 			FindingCriteria: copyRaw(in.FindingCriteria),
 			Tags:            copyTags(in.Tags),
 			CreatedAt:       now,
@@ -98,6 +128,14 @@ func (m *Mock) GetFilter(_ context.Context, detectorID, filterName string) (*dri
 //
 //nolint:gocritic // hugeParam: signature is fixed by the driver.GuardDuty interface (by-value input).
 func (m *Mock) UpdateFilter(_ context.Context, in driver.UpdateFilterInput) (name string, err error) {
+	if in.Action != nil && !validFilterAction(*in.Action) {
+		return "", badRequest("action %q is invalid", *in.Action)
+	}
+
+	if in.Rank != nil && !validFilterRank(*in.Rank) {
+		return "", badRequest("rank %d is invalid: must be between %d and %d", *in.Rank, minFilterRank, maxFilterRank)
+	}
+
 	dd, err := m.getDetector(in.DetectorID)
 	if err != nil {
 		return "", err

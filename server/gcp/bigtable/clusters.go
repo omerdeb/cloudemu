@@ -41,6 +41,11 @@ func (h *Handler) serveClusters(w http.ResponseWriter, r *http.Request, rt *rout
 		return
 	}
 
+	if rt.verb != "" {
+		unsupportedVerb(w, rt.verb)
+		return
+	}
+
 	switch r.Method {
 	case http.MethodGet:
 		h.getCluster(w, r, rt)

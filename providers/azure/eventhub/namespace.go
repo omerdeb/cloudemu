@@ -1,6 +1,7 @@
 package eventhub
 
 import (
+	"cmp"
 	"context"
 	"maps"
 	"strings"
@@ -15,6 +16,8 @@ const (
 	defaultLocation = "eastus"
 	defaultSKU      = "Standard"
 	defaultCapacity = 1
+	// https://learn.microsoft.com/azure/event-hubs/event-hubs-quotas
+	maxThroughputUnits = 40
 	// hostSuffix is the DNS suffix of a namespace's AMQP and Kafka endpoint.
 	hostSuffix = ".servicebus.windows.net"
 )
@@ -44,6 +47,10 @@ func (d *namespaceData) in(ref driver.NamespaceRef) bool {
 func (m *Mock) CreateOrUpdateNamespace(
 	_ context.Context, ref driver.NamespaceRef, in driver.NamespaceInput,
 ) (*driver.Namespace, bool, error) {
+	if err := validateAutoInflate(skuOf(in.SKU).Tier, in.Settings); err != nil {
+		return nil, false, err
+	}
+
 	key := namespaceKey(ref.Name)
 	now := m.opts.Clock.Now().UTC()
 
@@ -53,6 +60,14 @@ func (m *Mock) CreateOrUpdateNamespace(
 		if !(*d).in(ref) {
 			return cerrors.New(cerrors.AlreadyExists,
 				"Namespace name '"+ref.Name+"' is not available. The specified name is already in use.")
+		}
+
+		if err := checkLocationChange((*d).Namespace.Location, in.Location); err != nil {
+			return err
+		}
+
+		if err := validateTierLimits(skuOf(in.SKU).Tier, (*d).Hubs); err != nil {
+			return err
 		}
 
 		(*d).replace(in, now)
@@ -74,6 +89,7 @@ func (m *Mock) CreateOrUpdateNamespace(
 		// Another create or delete of the name can land in between; then the
 		// next round sees it.
 		fresh := newNamespace(ref, now)
+		fresh.Namespace.Location = cmp.Or(in.Location, defaultLocation)
 		fresh.replace(in, now)
 
 		if out = fresh.Namespace.Clone(); m.namespaces.SetIfAbsent(key, fresh) {
@@ -99,24 +115,32 @@ func newNamespace(ref driver.NamespaceRef, now time.Time) *namespaceData {
 	}
 }
 
-// replace sets every settable field, a missing one to its default.
+// replace sets every field a write can change, a missing one to its default.
 func (d *namespaceData) replace(in driver.NamespaceInput, now time.Time) {
 	ns := &d.Namespace
-	ns.Location = in.Location
 	ns.Tags = maps.Clone(in.Tags)
 	ns.SKU = skuOf(in.SKU)
 	ns.Settings = in.Settings.Clone()
 	ns.UpdatedAt = now
-
-	if ns.Location == "" {
-		ns.Location = defaultLocation
-	}
 
 	// Azure reports 0 while auto-inflate is off; azurerm dereferences the
 	// field on every read.
 	if ns.Settings.MaximumThroughputUnits == nil {
 		ns.Settings.MaximumThroughputUnits = new(int32)
 	}
+}
+
+// checkLocationChange rejects moving an existing namespace: ARM sets a location
+// only at create. "East US" and "eastus" are one location.
+// https://github.com/Azure/azure-rest-api-specs/blob/main/specification/common-types/resource-management/v3/types.json
+func checkLocationChange(from, to string) error {
+	norm := func(l string) string { return strings.ToLower(strings.ReplaceAll(l, " ", "")) }
+	if to == "" || norm(from) == norm(to) {
+		return nil
+	}
+
+	return cerrors.NewReasonf(cerrors.FailedPrecondition, "InvalidResourceLocation",
+		"The provided location '%s' is not the same as the existing resource location '%s'.", to, from)
 }
 
 // skuOf fills in what a request leaves out. Azure always reports a tier and a
@@ -139,6 +163,36 @@ func skuOf(in *driver.SKU) driver.SKU {
 	return out
 }
 
+func validateAutoInflate(tier string, settings driver.NamespaceSettings) error {
+	if enabled := settings.IsAutoInflateEnabled; enabled != nil && *enabled && !equal(tier, defaultSKU) {
+		return cerrors.New(cerrors.InvalidArgument, "Auto-inflate is supported only on the Standard tier.")
+	}
+
+	if units := settings.MaximumThroughputUnits; units != nil && (*units < 0 || *units > maxThroughputUnits) {
+		return cerrors.Newf(cerrors.InvalidArgument, "maximumThroughputUnits must be between 0 and %d.", maxThroughputUnits)
+	}
+
+	return nil
+}
+
+func validateTierLimits(tier string, hubs map[string]*hubData) error {
+	if !equal(tier, "Basic") {
+		return nil
+	}
+
+	if len(hubs) > maxHubsBasic {
+		return cerrors.New(cerrors.InvalidArgument, "A Basic namespace supports at most 10 event hubs.")
+	}
+
+	for _, hub := range hubs {
+		if len(hub.ConsumerGroups) > 1 {
+			return cerrors.New(cerrors.InvalidArgument, "A Basic event hub supports only one consumer group.")
+		}
+	}
+
+	return nil
+}
+
 // UpdateNamespace changes only the fields the input sets.
 func (m *Mock) UpdateNamespace(
 	_ context.Context, ref driver.NamespaceRef, in driver.NamespaceInput,
@@ -146,10 +200,11 @@ func (m *Mock) UpdateNamespace(
 	var out driver.Namespace
 
 	err := m.mutateNamespace(ref, func(d *namespaceData) error {
-		ns := &d.Namespace
+		// Validate the merged tier and settings before committing any part of the patch.
+		ns := d.Namespace
 
-		if in.Location != "" {
-			ns.Location = in.Location
+		if err := checkLocationChange(ns.Location, in.Location); err != nil {
+			return err
 		}
 
 		if in.Tags != nil {
@@ -162,7 +217,16 @@ func (m *Mock) UpdateNamespace(
 
 		mergeSettings(&ns.Settings, in.Settings.Clone())
 
+		if err := validateAutoInflate(ns.SKU.Tier, ns.Settings); err != nil {
+			return err
+		}
+
+		if err := validateTierLimits(ns.SKU.Tier, d.Hubs); err != nil {
+			return err
+		}
+
 		ns.UpdatedAt = m.opts.Clock.Now().UTC()
+		d.Namespace = ns
 		out = ns.Clone()
 
 		return nil

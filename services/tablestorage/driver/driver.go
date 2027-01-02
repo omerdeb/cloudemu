@@ -46,7 +46,7 @@ type QueryOptions struct {
 	// grammar (eq/ne/gt/ge/lt/le joined by and/or/not with parentheses over
 	// string, numeric, boolean, datetime and guid literals) is supported.
 	Filter string
-	// Top caps the number of entities returned in this page (0 = no cap).
+	// Top requests the page size (values outside 1–1000 use 1000).
 	Top int
 	// Select is a raw comma-separated $select property-name list restricting
 	// which properties each returned entity carries. Empty means no
@@ -55,7 +55,7 @@ type QueryOptions struct {
 	// service: PartitionKey, RowKey and Timestamp only when selected.
 	Select string
 	// NextPartitionKey/NextRowKey are the continuation position from a prior
-	// page; results resume strictly after this (PartitionKey, RowKey).
+	// page; results resume at or after this (PartitionKey, RowKey).
 	NextPartitionKey string
 	NextRowKey       string
 	// Within, when set, limits the query to the keys it contains. An entity
@@ -92,13 +92,16 @@ const (
 )
 
 // BatchOp is one sub-operation of an entity group transaction. All ops in a
-// transaction share a PartitionKey.
+// transaction share a table and a PartitionKey.
 type BatchOp struct {
 	Type         BatchOpType
 	PartitionKey string
 	RowKey       string
 	Entity       Entity
 	IfMatch      string
+	// Table is the table the op names, in the form ApplyBatch takes it. Empty
+	// means the table of the ApplyBatch call.
+	Table string
 }
 
 // BatchResult is the per-op outcome of a successful ApplyBatch, carrying the

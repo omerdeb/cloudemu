@@ -261,7 +261,7 @@ func (h *Handler) createOrUpdate(w http.ResponseWriter, r *http.Request, rp azur
 		Runtime:     req.Properties.SiteConfig.LinuxFxVersion,
 		Handler:     handler,
 		Tags:        req.Tags,
-		Environment: appSettingsToMap(settings),
+		Environment: environmentUpdate(settings, req.Properties.SiteConfig.AppSettings != nil),
 	}
 
 	// Site names are global (*.azurewebsites.net): a name another resource
@@ -381,7 +381,8 @@ func extractPatchSettings(req patchSiteRequest) (handler string, settings []name
 // patchFunctionConfig builds the partial FunctionConfig a PATCH applies to the
 // portable function. Only fields the body supplied are set; UpdateFunction's
 // applyConfigUpdates then preserves every zero field, so an omitted runtime,
-// handler, tags or app-settings block is left untouched.
+// handler, tags or app-settings block is left untouched. An app-settings block
+// sent empty clears the environment.
 //
 //nolint:gocritic // rp/req travel the dispatch chain once per request.
 func patchFunctionConfig(
@@ -393,9 +394,7 @@ func patchFunctionConfig(
 		cfg.Runtime = *req.Properties.SiteConfig.LinuxFxVersion
 	}
 
-	if hasSettings {
-		cfg.Environment = appSettingsToMap(settings)
-	}
+	cfg.Environment = environmentUpdate(settings, hasSettings)
 
 	return cfg
 }
@@ -719,18 +718,21 @@ func createPlan(w http.ResponseWriter, r *http.Request, rp azurearm.ResourcePath
 	azurearm.WriteJSON(w, http.StatusOK, toServerFarmResource(rp, plan))
 }
 
-// deletePlan serves DELETE .../serverfarms/{name} (Plans.Delete). Real Azure
-// answers 200 or 204 on success; this mock always answers 200, matching the
-// site DELETE above.
+// deletePlan serves DELETE .../serverfarms/{name} (Plans.Delete): 200 when the
+// plan existed, 204 when it was already absent.
 //
 //nolint:gocritic // rp travels the dispatch chain once per request.
 func deletePlan(w http.ResponseWriter, r *http.Request, rp azurearm.ResourcePath, store sdrv.AppServicePlans) {
-	if err := store.DeleteAppServicePlan(r.Context(), rp.Subscription, rp.ResourceGroup, rp.ResourceName); err != nil {
-		azurearm.WriteCErr(w, err)
-		return
-	}
+	err := store.DeleteAppServicePlan(r.Context(), rp.Subscription, rp.ResourceGroup, rp.ResourceName)
 
-	w.WriteHeader(http.StatusOK)
+	switch {
+	case cerrors.IsNotFound(err):
+		w.WriteHeader(http.StatusNoContent)
+	case err != nil:
+		azurearm.WriteCErr(w, err)
+	default:
+		w.WriteHeader(http.StatusOK)
+	}
 }
 
 // listPlanWebApps serves GET .../serverfarms/{name}/sites (Plans.ListWebApps).
@@ -1018,6 +1020,17 @@ func fromSiteMetaIdentity(in *sdrv.SiteIdentity) *siteIdentity {
 	}
 
 	return out
+}
+
+// environmentUpdate is the environment a PUT or PATCH hands to the function.
+// UpdateFunction keeps the stored environment for a nil map, so that stands for
+// an omitted app-settings block, and one that was sent empty is an empty map.
+func environmentUpdate(settings []nameValue, sent bool) map[string]string {
+	if env := appSettingsToMap(settings); env != nil || !sent {
+		return env
+	}
+
+	return map[string]string{}
 }
 
 func appSettingsToMap(settings []nameValue) map[string]string {

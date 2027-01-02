@@ -23,6 +23,13 @@ func (h *Handler) createOrUpdateServer(w http.ResponseWriter, r *http.Request, r
 	reqTLS := stringFrom(body.Properties, func(p *armServerProps) string { return p.MinimalTLSVersion })
 	reqPNA := stringFrom(body.Properties, func(p *armServerProps) string { return p.PublicNetworkAccess })
 	reqRONA := stringFrom(body.Properties, func(p *armServerProps) string { return p.RestrictOutboundNetworkAccess })
+	reqPrimary := stringFrom(body.Properties, serverPrimaryIdentity)
+	reqAzureADOnly := boolFrom(body.Properties, func(p *armServerProps) bool {
+		return p.Administrators != nil &&
+			p.Administrators.AzureADOnlyAuthentication != nil &&
+			*p.Administrators.AzureADOnlyAuthentication
+	})
+	reqAzureADAdministrator := azureADAdministratorFrom(body.Properties)
 
 	cfg := rdsdriver.ClusterConfig{
 		ID:             rp.ResourceName,
@@ -38,6 +45,10 @@ func (h *Handler) createOrUpdateServer(w http.ResponseWriter, r *http.Request, r
 		MinimalTLSVersion:             reqTLS,
 		PublicNetworkAccess:           reqPNA,
 		RestrictOutboundNetworkAccess: reqRONA,
+		Identity:                      body.Identity,
+		PrimaryUserAssignedIdentityID: reqPrimary,
+		AzureADOnlyAuthentication:     reqAzureADOnly,
+		AzureADAdministrator:          reqAzureADAdministrator,
 	}
 
 	// ARM PUT of a new resource returns 201 Created; an in-place update of an
@@ -61,6 +72,8 @@ func (h *Handler) createOrUpdateServer(w http.ResponseWriter, r *http.Request, r
 			MinimalTLSVersion:             reqTLS,
 			PublicNetworkAccess:           reqPNA,
 			RestrictOutboundNetworkAccess: reqRONA,
+			Identity:                      body.Identity,
+			PrimaryUserAssignedIdentityID: reqPrimary,
 		})
 		if err != nil {
 			azurearm.WriteCErr(w, err)
@@ -85,6 +98,8 @@ func (h *Handler) updateServer(w http.ResponseWriter, r *http.Request, rp *azure
 		MinimalTLSVersion:             stringFrom(body.Properties, func(p *armServerProps) string { return p.MinimalTLSVersion }),
 		PublicNetworkAccess:           stringFrom(body.Properties, func(p *armServerProps) string { return p.PublicNetworkAccess }),
 		RestrictOutboundNetworkAccess: stringFrom(body.Properties, serverRestrictOutbound),
+		Identity:                      body.Identity,
+		PrimaryUserAssignedIdentityID: stringFrom(body.Properties, serverPrimaryIdentity),
 	}
 
 	cluster, err := h.db.ModifyCluster(r.Context(), rp.ResourceName, input)
@@ -164,10 +179,12 @@ func dbCfgFromBody(body *armDatabase, rp *azurearm.ResourcePath) rdsdriver.Datab
 		Name:     rp.SubResourceName,
 		Location: body.Location,
 		Tags:     body.Tags,
+		Identity: body.Identity,
 	}
 	if body.SKU != nil {
 		cfg.SKUName = body.SKU.Name
 		cfg.SKUTier = body.SKU.Tier
+		cfg.SKUFamily = body.SKU.Family
 		cfg.SKUCapacity = body.SKU.Capacity
 	}
 
@@ -238,6 +255,45 @@ func (h *Handler) putDatabase(w http.ResponseWriter, r *http.Request, rp *azurea
 	azurearm.WriteCErr(w, err)
 }
 
+// patchDatabase changes an existing database. Unlike PUT it never creates one.
+func (h *Handler) patchDatabase(w http.ResponseWriter, r *http.Request, rp *azurearm.ResourcePath, db rdsdriver.Databases) {
+	var body armDatabase
+	if !azurearm.DecodeJSON(w, r, &body) {
+		return
+	}
+
+	cfg := dbCfgFromBody(&body, rp)
+
+	out, err := replaceDatabase(r.Context(), db, &body, &cfg)
+
+	switch {
+	case err == nil:
+		azurearm.WriteJSON(w, http.StatusOK, toARMDatabase(out, rp))
+	case cerrors.IsNotFound(err):
+		h.writePatchNotFound(r.Context(), w, db, &cfg, err)
+	default:
+		azurearm.WriteCErr(w, err)
+	}
+}
+
+// writePatchNotFound tells a missing server or database from a missing
+// elastic pool, the other NotFound a database update can raise.
+func (h *Handler) writePatchNotFound(
+	ctx context.Context, w http.ResponseWriter, db rdsdriver.Databases, cfg *rdsdriver.DatabaseConfig, err error,
+) {
+	if _, getErr := db.GetDatabase(ctx, cfg.Server, cfg.Name); getErr == nil {
+		h.writeDatabaseNotFound(ctx, w, cfg.Server, nil, err)
+		return
+	}
+
+	if clusters, dErr := h.db.DescribeClusters(ctx, []string{cfg.Server}); dErr != nil || len(clusters) == 0 {
+		azurearm.WriteParentNotFound(w, err)
+		return
+	}
+
+	azurearm.WriteCErr(w, err)
+}
+
 // writeDatabaseNotFound distinguishes the two NotFound causes a database
 // create/replace can raise: a missing parent server (real Azure answers 404
 // ParentResourceNotFound for a child under an absent parent) vs an existing
@@ -268,11 +324,19 @@ func (h *Handler) writeDatabaseNotFound(
 // mergeDatabaseFields to keep that function's cyclomatic complexity down.
 func mergeDatabaseSKUAndProps(merged *rdsdriver.Database, cfg *rdsdriver.DatabaseConfig) {
 	if cfg.SKUName != "" {
+		if merged.SKUName != cfg.SKUName && cfg.SKUFamily == "" {
+			merged.SKUFamily = ""
+		}
+
 		merged.SKUName = cfg.SKUName
 	}
 
 	if cfg.SKUTier != "" {
 		merged.SKUTier = cfg.SKUTier
+	}
+
+	if cfg.SKUFamily != "" {
+		merged.SKUFamily = cfg.SKUFamily
 	}
 
 	if cfg.SKUCapacity != 0 {
@@ -311,6 +375,10 @@ func mergeDatabaseFields(existing *rdsdriver.Database, body *armDatabase, cfg *r
 
 	if cfg.Tags != nil {
 		merged.Tags = cfg.Tags
+	}
+
+	if cfg.Identity != nil {
+		merged.Identity = cfg.Identity
 	}
 
 	// ElasticPoolID is merged on pointer presence, not on cfg's zero-value check:
@@ -368,12 +436,16 @@ func replaceDatabase(
 		Tags:                    merged.Tags,
 		SKUName:                 merged.SKUName,
 		SKUTier:                 merged.SKUTier,
+		SKUFamily:               merged.SKUFamily,
 		SKUCapacity:             merged.SKUCapacity,
 		ZoneRedundant:           merged.ZoneRedundant,
 		ElasticPoolID:           merged.ElasticPoolID,
 		MaxSizeBytes:            merged.MaxSizeBytes,
 		BackupStorageRedundancy: merged.BackupStorageRedundancy,
 		ReadScale:               merged.ReadScale,
+		CreateMode:              cfg.CreateMode,
+		SourceDatabaseID:        cfg.SourceDatabaseID,
+		Identity:                merged.Identity,
 	})
 }
 
@@ -424,6 +496,11 @@ func (h *Handler) listDatabases(
 	w http.ResponseWriter, r *http.Request, rp *azurearm.ResourcePath, db rdsdriver.Databases,
 ) {
 	items, err := db.ListDatabases(r.Context(), rp.ResourceName)
+	if cerrors.IsNotFound(err) {
+		azurearm.WriteParentNotFound(w, err)
+		return
+	}
+
 	if err != nil {
 		azurearm.WriteCErr(w, err)
 		return
@@ -441,11 +518,44 @@ func (h *Handler) listDatabases(
 // props; a named func keeps the ModifyInstanceInput literal under the line limit.
 func serverRestrictOutbound(p *armServerProps) string { return p.RestrictOutboundNetworkAccess }
 
+// serverPrimaryIdentity extracts primaryUserAssignedIdentityId from server props.
+func serverPrimaryIdentity(p *armServerProps) string { return p.PrimaryUserAssignedIdentityID }
+
+func azureADAdministratorFrom(p *armServerProps) *rdsdriver.AzureADAdministrator {
+	if p == nil || p.Administrators == nil {
+		return nil
+	}
+
+	admin := p.Administrators
+	if admin.AdministratorType == "" && admin.PrincipalType == "" &&
+		admin.Login == "" && admin.SID == "" && admin.TenantID == "" {
+		return nil
+	}
+
+	return &rdsdriver.AzureADAdministrator{
+		AdministratorType: admin.AdministratorType,
+		PrincipalType:     admin.PrincipalType,
+		Login:             admin.Login,
+		SID:               admin.SID,
+		TenantID:          admin.TenantID,
+	}
+}
+
+func boolPtr(value bool) *bool { return &value }
+
 // stringFrom returns f(p) when p is non-nil, else "". A small helper that
 // keeps body decoders compact when most fields are pointer-deref accesses.
 func stringFrom[T any](p *T, f func(*T) string) string {
 	if p == nil {
 		return ""
+	}
+
+	return f(p)
+}
+
+func boolFrom[T any](p *T, f func(*T) bool) bool {
+	if p == nil {
+		return false
 	}
 
 	return f(p)

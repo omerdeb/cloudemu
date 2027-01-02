@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
@@ -49,6 +50,44 @@ func TestMLWorkspaceLifecycle(t *testing.T) {
 
 	list := do(t, http.MethodGet, url+mlBase()+"/workspaces", nil)
 	assert.Len(t, list["value"], 1)
+}
+
+func TestMLWorkspaceSKU(t *testing.T) {
+	url := newMLServer(t) + mlBase() + "/workspaces/ws1"
+
+	created := do(t, http.MethodPut, url, map[string]any{"location": "eastus", "sku": map[string]any{"name": "Standard", "tier": "Premium"}})
+	assert.Equal(t, map[string]any{"name": "Standard", "tier": "Premium"}, created["sku"])
+
+	patched := do(t, http.MethodPatch, url, map[string]any{"tags": map[string]any{"a": "b"}})
+	assert.Equal(t, created["sku"], patched["sku"])
+
+	patched = do(t, http.MethodPatch, url, map[string]any{"sku": map[string]any{"name": "Free"}})
+	assert.Equal(t, map[string]any{"name": "Free", "tier": "Free"}, patched["sku"])
+}
+
+// ARM compares resource types without regard to case, and keeps the casing of names.
+func TestMLResourceTypesIgnoreCase(t *testing.T) {
+	url := newMLServer(t)
+	upper := "/subscriptions/" + sub + "/resourcegroups/" + rg + "/providers/microsoft.machinelearningservices/Workspaces/ws1"
+	do(t, http.MethodPut, url+upper, map[string]any{"location": "eastus"})
+
+	for _, tt := range []struct{ put, get, typ string }{
+		{"/dataStores/Store1", "/datastores/Store1", "datastores"},
+		{"/Computes/Store1", "/computes/Store1", "computes"},
+		{"/onlineendpoints/Store1", "/onlineEndpoints/Store1", "onlineEndpoints"},
+		{"/Models/m/Versions/Store1", "/models/m/versions/Store1", "models/versions"},
+	} {
+		put := do(t, http.MethodPut, url+upper+tt.put, map[string]any{"properties": map[string]any{}})
+		got := do(t, http.MethodGet, url+mlBase()+"/workspaces/ws1"+tt.get, nil)
+		assert.Equal(t, "Store1", got["name"], tt.put)
+		assert.True(t, strings.HasSuffix(got["id"].(string), "/workspaces/ws1"+tt.get), "%s: id %v", tt.put, got["id"])
+		assert.Equal(t, got["id"], put["id"], tt.put)
+		assert.Equal(t, "Microsoft.MachineLearningServices/workspaces/"+tt.typ, got["type"], tt.put)
+	}
+
+	do(t, http.MethodPost, url+upper+"/Computes/Store1/Stop", nil)
+	compute := do(t, http.MethodGet, url+upper+"/computes/Store1", nil)
+	assert.Equal(t, "Stopped", props(props(compute))["state"])
 }
 
 func TestMLComputeLifecycle(t *testing.T) {
@@ -152,6 +191,19 @@ func TestMLDatastoresConnectionsSchedulesRegistries(t *testing.T) {
 		"properties": map[string]any{"displayName": "nightly", "trigger": map[string]any{"expression": "0 0 * * *"}},
 	})
 	assert.Equal(t, "nightly", sched["name"])
+	assert.Equal(t, true, sched["properties"].(map[string]any)["isEnabled"], "isEnabled defaults to true when omitted")
+
+	paused := do(t, http.MethodPut, url+mlBase()+"/workspaces/ws1/schedules/paused", map[string]any{
+		"properties": map[string]any{
+			"isEnabled": false,
+			"trigger":   map[string]any{"expression": "0 * * * *"},
+			"action":    map[string]any{"actionType": "CreateJob"},
+		},
+	})
+	assert.Equal(t, false, paused["properties"].(map[string]any)["isEnabled"], "PUT must return the requested isEnabled=false")
+
+	got := do(t, http.MethodGet, url+mlBase()+"/workspaces/ws1/schedules/paused", nil)
+	assert.Equal(t, false, got["properties"].(map[string]any)["isEnabled"], "GET must return the stored isEnabled=false")
 
 	reg := do(t, http.MethodPut, url+mlBase()+"/registries/reg1", map[string]any{"location": "eastus"})
 	assert.Equal(t, "reg1", reg["name"])
@@ -193,6 +245,8 @@ func TestSDKMachineLearningWorkspaceAndAssets(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, created.Workspace.Name)
 	assert.Equal(t, "ws1", *created.Workspace.Name)
+	require.NotNil(t, created.Workspace.SKU)
+	assert.Equal(t, "Basic", *created.Workspace.SKU.Name)
 
 	got, err := ws.Get(ctx, rg, "ws1", nil)
 	require.NoError(t, err)

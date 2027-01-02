@@ -246,10 +246,10 @@
 {"error":{"code":400,"message":"versionTemplate.algorithm is required and must be a valid algorithm","errors":[{"message":"versionTemplate.algorithm is required and must be a valid algorithm","reason":"invalid"}],"status":"INVALID_ARGUMENT"}}
 == kms destroy duration
 400 application/json
-{"error":{"code":400,"message":"invalid destroyScheduledDuration","errors":[{"message":"invalid destroyScheduledDuration","reason":"invalid"}],"status":"INVALID_ARGUMENT"}}
+{"error":{"code":400,"message":"invalid destroyScheduledDuration \"BAD\": it must be a duration in seconds between 86400s and 10368000s","errors":[{"message":"invalid destroyScheduledDuration \"BAD\": it must be a duration in seconds between 86400s and 10368000s","reason":"invalid"}],"status":"INVALID_ARGUMENT"}}
 == kms rotation period
 400 application/json
-{"error":{"code":400,"message":"invalid rotationPeriod","errors":[{"message":"invalid rotationPeriod","reason":"invalid"}],"status":"INVALID_ARGUMENT"}}
+{"error":{"code":400,"message":"invalid rotationPeriod \"BAD\": it must be a duration in seconds between 86400s and 3153600000s","errors":[{"message":"invalid rotationPeriod \"BAD\": it must be a duration in seconds between 86400s and 3153600000s","reason":"invalid"}],"status":"INVALID_ARGUMENT"}}
 == kms patched algorithm
 400 application/json
 {"error":{"code":400,"message":"invalid versionTemplate.algorithm","errors":[{"message":"invalid versionTemplate.algorithm","reason":"invalid"}],"status":"INVALID_ARGUMENT"}}
@@ -453,7 +453,7 @@
 {"error":{"code":400,"message":"Resource name \"projects/demo/databases/other/documents/c/d\" does not belong to database \"projects/demo/databases/(default)\".","status":"INVALID_ARGUMENT"}}
 == firestore query operator
 400 application/json
-{"error":{"code":400,"message":"unsupported filter op \"BAD\"","status":"INVALID_ARGUMENT"}}
+{"error":{"code":400,"message":"unsupported filter op \"BAD\" on field \"a\"","status":"INVALID_ARGUMENT"}}
 == firestore query empty list
 400 application/json
 {"error":{"code":400,"message":"IN / NOT_IN / ARRAY_CONTAINS_ANY require a non-empty array value","status":"INVALID_ARGUMENT"}}
@@ -575,8 +575,8 @@
 404 application/json
 {"error":{"code":404,"message":"bucket \"refused-none\" not found","errors":[{"message":"bucket \"refused-none\" not found","domain":"global","reason":"notFound"}]}}
 == storage patch of a missing bucket with another metageneration
-412 application/json
-{"error":{"code":412,"message":"conditionNotMet: ifMetagenerationMatch","errors":[{"message":"conditionNotMet: ifMetagenerationMatch","domain":"global","reason":"conditionNotMet"}]}}
+404 application/json
+{"error":{"code":404,"message":"bucket \"refused-none\" not found","errors":[{"message":"bucket \"refused-none\" not found","domain":"global","reason":"notFound"}]}}
 == storage delete metageneration match
 412 application/json
 {"error":{"code":412,"message":"conditionNotMet: ifMetagenerationMatch","errors":[{"message":"conditionNotMet: ifMetagenerationMatch","domain":"global","reason":"conditionNotMet"}]}}
@@ -1302,7 +1302,7 @@
 {"error":{"code":400,"message":"Service account disabled@demo.iam.gserviceaccount.com is disabled.","status":"FAILED_PRECONDITION"}}
 == iam token of a missing account
 403 application/json
-{"error":{"code":403,"message":"Permission 'iam.serviceAccounts.getAccessToken' denied on resource (or it may not exist).","errors":[{"message":"Permission 'iam.serviceAccounts.getAccessToken' denied on resource (or it may not exist).","reason":"forbidden"}],"status":"PERMISSION_DENIED"}}
+{"error":{"code":403,"message":"Permission 'iam.serviceAccounts.getAccessToken' denied on resource (or it may not exist).","errors":[{"message":"Permission 'iam.serviceAccounts.getAccessToken' denied on resource (or it may not exist).","reason":"forbidden"}],"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"IAM_PERMISSION_DENIED","domain":"iam.googleapis.com","metadata":{"permission":"iam.serviceAccounts.getAccessToken"}}]}}
 == dns zone name
 400 application/json
 {"error":{"code":400,"message":"the managed zone name must match [a-z]([-a-z0-9]*[a-z0-9])?","errors":[{"message":"the managed zone name must match [a-z]([-a-z0-9]*[a-z0-9])?","reason":"invalid"}],"status":"INVALID_ARGUMENT"}}
@@ -1341,10 +1341,10 @@
 {"error":{"code":400,"message":"field persistenceConfig.bad in updateMask cannot be updated","errors":[{"message":"field persistenceConfig.bad in updateMask cannot be updated","reason":"invalid"}],"status":"INVALID_ARGUMENT"}}
 == fcm message without a target
 400 application/json
-{"error":{"code":400,"message":"exactly one of token, topic, condition is required","errors":[{"message":"exactly one of token, topic, condition is required","reason":"INVALID_ARGUMENT"}],"status":"INVALID_ARGUMENT"}}
+{"error":{"code":400,"message":"exactly one of fid, token, topic, condition is required","errors":[{"message":"exactly one of fid, token, topic, condition is required","reason":"INVALID_ARGUMENT"}],"status":"INVALID_ARGUMENT"}}
 == fcm message with two targets
 400 application/json
-{"error":{"code":400,"message":"exactly one of token, topic, condition may be set","errors":[{"message":"exactly one of token, topic, condition may be set","reason":"INVALID_ARGUMENT"}],"status":"INVALID_ARGUMENT"}}
+{"error":{"code":400,"message":"exactly one of fid, token, topic, condition may be set, got token, topic","errors":[{"message":"exactly one of fid, token, topic, condition may be set, got token, topic","reason":"INVALID_ARGUMENT"}],"status":"INVALID_ARGUMENT"}}
 == function source without an entry point
 400 application/json
 {"error":{"code":400,"message":"entryPoint is required","status":"INVALID_ARGUMENT"}}

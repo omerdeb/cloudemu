@@ -22,6 +22,8 @@ func (h *Handler) signBlob(w http.ResponseWriter, r *http.Request, email string)
 	var body struct {
 		Payload     string `json:"payload"`
 		BytesToSign string `json:"bytesToSign"`
+		// Delegates is accepted and not checked: cloudemu has no caller identity.
+		Delegates []string `json:"delegates"`
 	}
 
 	if !decodeJSONBody(w, r, &body) {
@@ -61,6 +63,8 @@ func (h *Handler) signBlob(w http.ResponseWriter, r *http.Request, email string)
 func (h *Handler) signJwt(w http.ResponseWriter, r *http.Request, email string) {
 	var body struct {
 		Payload string `json:"payload"`
+		// Delegates is accepted and not checked: cloudemu has no caller identity.
+		Delegates []string `json:"delegates"`
 	}
 
 	if !decodeJSONBody(w, r, &body) {
@@ -133,13 +137,15 @@ func (h *Handler) ensureSystemKey(ctx context.Context, email string) (string, *r
 	}
 
 	s, ok := h.iam.(iamdriver.GCPExtras)
-	if !ok {
+	maker, makes := h.iam.(iamdriver.GCPKeyMaker)
+
+	if !ok || !makes {
 		return "", nil, errNoKeyImporter
 	}
 
 	// The candidate is made outside any lock; the provider keeps the first one
 	// stored, so concurrent first signatures agree on one key.
-	keyID, _, stored, err := newKeyMaterial(iamdriver.GCPKeyAlgRSA2048, keyTypeSystemManaged)
+	keyID, _, stored, err := maker.NewServiceAccountKeyMaterial(iamdriver.GCPKeyAlgRSA2048, keyTypeSystemManaged)
 	if err != nil {
 		return "", nil, err
 	}

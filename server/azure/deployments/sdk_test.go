@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -23,6 +24,7 @@ import (
 	cloudemu "github.com/stackshy/cloudemu/v2"
 	"github.com/stackshy/cloudemu/v2/config"
 	"github.com/stackshy/cloudemu/v2/internal/sdkconfig"
+	"github.com/stackshy/cloudemu/v2/server/authctx"
 	azureserver "github.com/stackshy/cloudemu/v2/server/azure"
 )
 
@@ -44,6 +46,12 @@ func newEnv(t *testing.T, opts ...config.Option) *env {
 	provider := cloudemu.NewAzure(append([]config.Option{config.WithAzureSubscriptions(testSub)}, opts...)...)
 	ts := httptest.NewTLSServer(azureserver.New(azureserver.DriversFrom(provider)))
 	t.Cleanup(ts.Close)
+
+	return newEnvWithServer(t, ts)
+}
+
+func newEnvWithServer(t *testing.T, ts *httptest.Server) *env {
+	t.Helper()
 
 	clientOpts := &arm.ClientOptions{ClientOptions: azcore.ClientOptions{
 		Cloud: cloud.Configuration{
@@ -338,6 +346,47 @@ func TestGetListExistenceExportAndOperations(t *testing.T) {
 	one, err := opsClient.Get(e.ctx, testRG, "first", *ops[0].OperationID, nil)
 	if err != nil || *one.OperationID != *ops[0].OperationID {
 		t.Errorf("operations Get = %v, %v", one.OperationID, err)
+	}
+}
+
+func TestCalculateTemplateHash(t *testing.T) {
+	e := newEnv(t)
+	const hashPath = "/providers/Microsoft.Resources/calculateTemplateHash"
+
+	input := map[string]any{"contentVersion": "1.0.0.0", "resources": []any{}}
+	got, err := e.deps.CalculateTemplateHash(e.ctx, input, nil)
+	if err != nil {
+		t.Fatalf("CalculateTemplateHash: %v", err)
+	}
+
+	if got.MinifiedTemplate == nil || got.TemplateHash == nil || *got.MinifiedTemplate == "" || *got.TemplateHash == "" {
+		t.Fatalf("result = %+v, want minifiedTemplate and templateHash", got.TemplateHashResult)
+	}
+
+	var minified map[string]any
+	if err = json.Unmarshal([]byte(*got.MinifiedTemplate), &minified); err != nil {
+		t.Fatalf("minifiedTemplate is not JSON: %v", err)
+	}
+
+	if minified["contentVersion"] != "1.0.0.0" {
+		t.Errorf("minifiedTemplate = %s", *got.MinifiedTemplate)
+	}
+
+	// ARM resource-provider paths are case-insensitive.
+	status, body := e.raw(t, http.MethodPost, strings.ToLower(hashPath)+"?api-version=2022-09-01",
+		`{"resources":[],"contentVersion":"1.0.0.0"}`)
+	if status != http.StatusOK || !strings.Contains(body, `"minifiedTemplate"`) || !strings.Contains(body, `"templateHash"`) {
+		t.Fatalf("lower-case path answered %d %s", status, body)
+	}
+
+	status, body = e.raw(t, http.MethodPost, hashPath+"?api-version=2022-09-01", `{`)
+	if status != http.StatusBadRequest || !strings.Contains(body, `"InvalidRequestContent"`) || strings.Contains(body, "odata.error") {
+		t.Fatalf("invalid JSON answered %d %s", status, body)
+	}
+
+	status, body = e.raw(t, http.MethodGet, hashPath+"?api-version=2022-09-01", ``)
+	if status != http.StatusMethodNotAllowed || !strings.Contains(body, `"MethodNotAllowed"`) || strings.Contains(body, "odata.error") {
+		t.Fatalf("GET answered %d %s", status, body)
 	}
 }
 
@@ -821,5 +870,306 @@ func TestReferenceToLaterResourceIsAnImplicitDependency(t *testing.T) {
 	got, err := vn.Get(e.ctx, testRG, "tagged", nil)
 	if err != nil || !strings.Contains(*got.Tags["blob"], "sa1000x") {
 		t.Errorf("vnet = %+v, %v, want its blob tag filled from the storage account", got.Tags, err)
+	}
+}
+
+const providersTemplate = `{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+  "contentVersion": "1.0.0.0",
+  "resources": [],
+  "outputs": {
+    "computeApiVersion": {"type": "string", "value": "[providers('Microsoft.Compute','virtualMachineScaleSets').apiVersions[0]]"},
+    "computeNamespace": {"type": "string", "value": "[providers('Microsoft.Compute').namespace]"},
+    "computeTypeCount": {"type": "int", "value": "[length(providers('Microsoft.Compute').resourceTypes)]"}
+  }
+}`
+
+func TestDeployProvidersFunction(t *testing.T) {
+	e := newEnv(t)
+
+	res, err := e.deploy(t, "providers", incremental(providersTemplate, nil))
+	if err != nil {
+		t.Fatalf("deploy: %v", err)
+	}
+
+	outs, ok := res.Properties.Outputs.(map[string]any)
+	if !ok {
+		t.Fatalf("outputs = %T %v", res.Properties.Outputs, res.Properties.Outputs)
+	}
+
+	apiVersion := outs["computeApiVersion"].(map[string]any)["value"].(string) //nolint:errcheck,forcetypeassert // test
+	if !strings.HasPrefix(apiVersion, "20") {
+		t.Errorf("computeApiVersion = %q, want a dated api-version", apiVersion)
+	}
+
+	if got := outs["computeNamespace"].(map[string]any)["value"]; got != "Microsoft.Compute" { //nolint:errcheck,forcetypeassert // test
+		t.Errorf("computeNamespace = %v", got)
+	}
+
+	if got, _ := outs["computeTypeCount"].(map[string]any)["value"].(float64); got < 1 { //nolint:errcheck,forcetypeassert // test
+		t.Errorf("computeTypeCount = %v, want at least one type", got)
+	}
+
+	if _, err = e.deploy(t, "providers-bad", incremental(`{
+      "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+      "contentVersion": "1.0.0.0",
+      "resources": [],
+      "outputs": {"x": {"type": "string", "value": "[providers('Microsoft.Nope','things').apiVersions[0]]"}}
+    }`, nil)); err == nil {
+		t.Error("providers() for an unknown namespace should fail the deployment")
+	}
+}
+
+const copyAndSecureOutputsTemplate = `{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+  "contentVersion": "1.0.0.0",
+  "parameters": {"password": {"type": "securestring"}},
+  "resources": [],
+  "outputs": {
+    "names": {"type": "array", "copy": {"count": 2, "input": "[concat('sa', copyIndex())]"}},
+    "password": {"type": "securestring", "value": "[parameters('password')]"},
+    "login": {"type": "secureObject", "value": {"user": "u", "password": "[parameters('password')]"}},
+    "nothing": {"type": "string", "value": "[null()]"}
+  }
+}`
+
+// TestCopyAndSecureOutputs: an output with a copy loop is an array, and a secure
+// output is returned with its type only.
+func TestCopyAndSecureOutputs(t *testing.T) {
+	e := newEnv(t)
+
+	res, err := e.deploy(t, "outputs", incremental(copyAndSecureOutputsTemplate, map[string]any{"password": "topsecret"}))
+	if err != nil {
+		t.Fatalf("deploy: %v", err)
+	}
+
+	got, err := e.deps.Get(e.ctx, testRG, "outputs", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	page, err := e.deps.NewListByResourceGroupPager(testRG, nil).NextPage(e.ctx)
+	if err != nil || len(page.Value) != 1 {
+		t.Fatalf("list = %+v, %v, want one deployment", page.Value, err)
+	}
+
+	want := map[string]any{
+		"names":    map[string]any{"type": "Array", "value": []any{"sa0", "sa1"}},
+		"password": map[string]any{"type": "SecureString"},
+		"login":    map[string]any{"type": "SecureObject"},
+		"nothing":  map[string]any{"type": "String", "value": nil},
+	}
+
+	for from, outputs := range map[string]any{
+		"put": res.Properties.Outputs, "get": got.Properties.Outputs, "list": page.Value[0].Properties.Outputs,
+	} {
+		if !reflect.DeepEqual(outputs, want) {
+			t.Errorf("%s: outputs = %v, want %v", from, outputs, want)
+		}
+	}
+}
+
+// TestParentCannotReadASecureOutput: reference() of a nested deployment returns
+// its outputs as a GET does, so a secure one has no value to read.
+func TestParentCannotReadASecureOutput(t *testing.T) {
+	e := newEnv(t)
+
+	parent := func(output string) string {
+		return `{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+  "contentVersion": "1.0.0.0",
+  "resources": [{"type": "Microsoft.Resources/deployments", "apiVersion": "2022-09-01", "name": "child", "properties": {
+    "mode": "Incremental", "expressionEvaluationOptions": {"scope": "inner"}, "template": {
+      "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+      "contentVersion": "1.0.0.0",
+      "resources": [],
+      "outputs": {"plain": {"type": "string", "value": "v"}, "secret": {"type": "securestring", "value": "topsecret"}}}}}],
+  "outputs": {"o": {"type": "string", "value": "[reference('child').outputs.` + output + `.value]"}}
+}`
+	}
+
+	res, err := e.deploy(t, "plain", incremental(parent("plain"), nil))
+	if err != nil {
+		t.Fatalf("deploy: %v", err)
+	}
+
+	if o := res.Properties.Outputs; !reflect.DeepEqual(o, map[string]any{"o": map[string]any{"type": "String", "value": "v"}}) {
+		t.Errorf("outputs = %v, want the child's plain output", o)
+	}
+
+	_, err = e.deploy(t, "secret", incremental(parent("secret"), nil))
+	if err == nil || !strings.Contains(err.Error(), "DeploymentOutputEvaluationFailed") || strings.Contains(err.Error(), "topsecret") {
+		t.Errorf("deploy = %v, want DeploymentOutputEvaluationFailed without the value", err)
+	}
+}
+
+func TestDeployNewTemplateFunctionsAndListKeys(t *testing.T) {
+	e := newEnv(t)
+
+	tpl := `{
+	  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+	  "contentVersion": "1.0.0.0",
+	  "resources": [
+	    {
+	      "type": "Microsoft.Storage/storageAccounts",
+	      "apiVersion": "2023-01-01",
+	      "name": "stfuncs1234",
+	      "location": "eastus",
+	      "kind": "StorageV2",
+	      "sku": {"name": "Standard_LRS"}
+	    }
+	  ],
+	  "outputs": {
+	    "u": {"type": "string", "value": "[uri('https://a/','b')]"},
+	    "env": {"type": "string", "value": "[environment().name]"},
+	    "cidr": {"type": "string", "value": "[cidrSubnet('10.10.0.0/16',24,2)]"},
+	    "filtered": {"type": "array", "value": "[filter(createArray(1,2,3,4),lambda('n',greater(lambdaVariables('n'),2)))]"},
+	    "key": {"type": "string", "value": "[listKeys(resourceId('Microsoft.Storage/storageAccounts','stfuncs1234'),'2023-01-01').keys[0].value]"}
+	  }
+	}`
+
+	res, err := e.deploy(t, "newfuncs", incremental(tpl, nil))
+	if err != nil {
+		t.Fatalf("deploy: %v", err)
+	}
+
+	outs, ok := res.Properties.Outputs.(map[string]any)
+	if !ok {
+		t.Fatalf("outputs = %T %v", res.Properties.Outputs, res.Properties.Outputs)
+	}
+
+	if got := outs["u"].(map[string]any)["value"]; got != "https://a/b" { //nolint:errcheck,forcetypeassert // test
+		t.Errorf("u = %v, want https://a/b", got)
+	}
+
+	if got := outs["env"].(map[string]any)["value"]; got != "AzureCloud" { //nolint:errcheck,forcetypeassert // test
+		t.Errorf("env = %v, want AzureCloud", got)
+	}
+
+	if got := outs["cidr"].(map[string]any)["value"]; got != "10.10.2.0/24" { //nolint:errcheck,forcetypeassert // test
+		t.Errorf("cidr = %v, want 10.10.2.0/24", got)
+	}
+
+	if got := outs["filtered"].(map[string]any)["value"]; !reflect.DeepEqual(got, []any{float64(3), float64(4)}) { //nolint:errcheck,forcetypeassert // test
+		t.Errorf("filtered = %#v, want [3 4]", got)
+	}
+
+	if key, _ := outs["key"].(map[string]any)["value"].(string); key == "" { //nolint:errcheck,forcetypeassert // test
+		t.Errorf("key is empty, outputs = %v", outs["key"])
+	}
+
+}
+
+func TestDeployerUsesAuthenticatedPrincipal(t *testing.T) {
+	p := cloudemu.NewAzure(config.WithAzureSubscriptions(testSub))
+	srv := azureserver.New(azureserver.DriversFrom(p))
+	wrapped := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx := authctx.WithAzurePrincipal(r.Context(), authctx.AzurePrincipal{ObjectID: "oid-123"})
+		srv.ServeHTTP(w, r.WithContext(ctx))
+	})
+
+	ts := httptest.NewTLSServer(wrapped)
+	t.Cleanup(ts.Close)
+
+	e := newEnvWithServer(t, ts)
+	res, err := e.deploy(t, "deployer-oid", incremental(`{
+	  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+	  "contentVersion": "1.0.0.0",
+	  "resources": [],
+	  "outputs": {
+	    "oid": {"type": "string", "value": "[deployer().objectId]"}
+	  }
+	}`, nil))
+	if err != nil {
+		t.Fatalf("deploy deployer-oid: %v", err)
+	}
+
+	outs, ok := res.Properties.Outputs.(map[string]any)
+	if !ok {
+		t.Fatalf("outputs = %T %v", res.Properties.Outputs, res.Properties.Outputs)
+	}
+
+	if got := outs["oid"].(map[string]any)["value"]; got != "oid-123" { //nolint:errcheck,forcetypeassert // test
+		t.Errorf("deployer().objectId = %#v, want oid-123", got)
+	}
+}
+
+func TestTemplateFunctionRegressionsSDK(t *testing.T) {
+	e := newEnv(t)
+
+	res, err := e.deploy(t, "fn-regressions", incremental(`{
+	  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+	  "contentVersion": "1.0.0.0",
+	  "resources": [
+	    {
+	      "type": "Microsoft.Web/sites",
+	      "apiVersion": "2023-12-01",
+	      "name": "app1",
+	      "location": "eastus",
+	      "kind": "functionapp",
+	      "properties": {
+	        "siteConfig": {
+	          "linuxFxVersion": "Node|20",
+	          "appSettings": [{"name": "ENV", "value": "prod"}]
+	        }
+	      }
+	    }
+	  ],
+	  "outputs": {
+	    "zonesWestUS2": {"type": "array", "value": "[pickZones('Microsoft.Compute','virtualMachines','westus2')]"},
+	    "zonesCdn": {"type": "array", "value": "[pickZones('Microsoft.Cdn','profiles','westus2')]"},
+	    "zonesWestUS": {"type": "array", "value": "[pickZones('Microsoft.Compute','virtualMachines','westus')]"},
+	    "uriScripts": {"type": "string", "value": "[uri('https://example.com/templates/','/scripts:v1.sh')]"},
+	    "uriDigits": {"type": "string", "value": "[uri('https://example.com/templates/','/2027:release.sh')]"},
+	    "flat": {"type": "array", "value": "[flatten(createArray(createArray(1,2),createArray(3,4)))]"},
+	    "intersectBig": {"type": "array", "value": "[intersection(createArray(9007199254740992),createArray(9007199254740993))]"},
+	    "appEnv": {"type": "string", "value": "[list(resourceId('Microsoft.Web/sites/config','app1','appsettings'),'2023-12-01').properties.ENV]"}
+	  }
+	}`, nil))
+	if err != nil {
+		t.Fatalf("deploy fn-regressions: %v", err)
+	}
+
+	outs, ok := res.Properties.Outputs.(map[string]any)
+	if !ok {
+		t.Fatalf("outputs = %T %v", res.Properties.Outputs, res.Properties.Outputs)
+	}
+
+	for name, want := range map[string]any{
+		"zonesWestUS2": []any{"1"},
+		"zonesCdn":     []any{},
+		"zonesWestUS":  []any{},
+		"uriScripts":   "https://example.com/templates/scripts:v1.sh",
+		"uriDigits":    "https://example.com/templates/2027:release.sh",
+		"flat":         []any{float64(1), float64(2), float64(3), float64(4)},
+		"intersectBig": []any{},
+		"appEnv":       "prod",
+	} {
+		entry, hasKey := outs[name].(map[string]any)
+		if !hasKey {
+			t.Fatalf("output %q missing or wrong type: %#v", name, outs[name])
+		}
+
+		if got := entry["value"]; !reflect.DeepEqual(got, want) {
+			t.Errorf("output %s = %#v, want %#v", name, got, want)
+		}
+	}
+
+	for name, expr := range map[string]string{
+		"flatten-mixed": "[flatten(createArray(createArray(1,2),3))]",
+		"cidrhost-31":   "[cidrHost('10.0.0.0/31',0)]",
+		"cidrhost-32":   "[cidrHost('10.0.0.0/32',0)]",
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, derr := e.deploy(t, name, incremental(`{
+			  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+			  "contentVersion": "1.0.0.0",
+			  "resources": [],
+			  "outputs": {"bad": {"type": "array", "value": "`+expr+`"}}
+			}`, nil))
+			if derr == nil {
+				t.Errorf("%s should fail deployment", expr)
+			}
+		})
 	}
 }
